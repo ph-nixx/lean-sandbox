@@ -1,0 +1,7 @@
+[package]
+name = "lean-agent"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+vsock = "0.5.5"

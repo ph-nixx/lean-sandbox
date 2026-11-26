@@ -1,6 +1,3 @@
-[package]
-name = "abelia-game-server"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
+[workspace]
+members = ["lean-agent", "orchestrator"]
+resolver = "3"
