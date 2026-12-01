@@ -100,7 +100,7 @@ MASK_SHORT="/30"
 GUEST_NET="172.16.0.$BASE/30"
 HOST_IFACE=$(ip -j route list default | jq -r '.[0].dev // empty')
 
-if [[ -z "$HOST_IFACE" ]]; then
+if [[ -z "$HOST_IFACE" && "$NET" != "0" ]]; then
     echo "No default route found; can't pick a host interface for NAT" >&2
     exit 1
 fi
@@ -177,21 +177,25 @@ sudo touch "$CHROOT/firecracker.log" "$CHROOT$METRICS_PATH"
 sudo chown "$JUID:$JGID" "$CHROOT/rootfs.ext4" "$CHROOT/firecracker.log" "$CHROOT$METRICS_PATH" "$CHROOT/run"
 
 # --- Tap device + NAT --------------------------------------------------------
-# Registered before any change, so a failure part-way through is also undone.
-PREV_IP_FORWARD="$(cat /proc/sys/net/ipv4/ip_forward)"
-trap teardown EXIT
+# Skipped entirely with NET=0: no tap, no ip_forward, no iptables rules, as in
+# production (D27). Registered before any change, so a failure part-way through
+# is also undone.
+if [[ "$NET" != "0" ]]; then
+    PREV_IP_FORWARD="$(cat /proc/sys/net/ipv4/ip_forward)"
+    trap teardown EXIT
 
-echo "Setting up $TAP_DEV ($TAP_IP$MASK_SHORT)"
-sudo ip link del "$TAP_DEV" 2>/dev/null || true
-sudo ip tuntap add dev "$TAP_DEV" mode tap user "$JUID" group "$JGID"
-sudo ip addr add "${TAP_IP}${MASK_SHORT}" dev "$TAP_DEV"
-sudo ip link set dev "$TAP_DEV" up
+    echo "Setting up $TAP_DEV ($TAP_IP$MASK_SHORT)"
+    sudo ip link del "$TAP_DEV" 2>/dev/null || true
+    sudo ip tuntap add dev "$TAP_DEV" mode tap user "$JUID" group "$JGID"
+    sudo ip addr add "${TAP_IP}${MASK_SHORT}" dev "$TAP_DEV"
+    sudo ip link set dev "$TAP_DEV" up
 
-sudo sysctl -qw net.ipv4.ip_forward=1
-echo "Forwarding + NAT for $GUEST_NET via $HOST_IFACE"
-ensure_rule -t filter FORWARD     "${FWD_OUT[@]}"
-ensure_rule -t filter FORWARD     "${FWD_IN[@]}"
-ensure_rule -t nat    POSTROUTING "${NAT[@]}"
+    sudo sysctl -qw net.ipv4.ip_forward=1
+    echo "Forwarding + NAT for $GUEST_NET via $HOST_IFACE"
+    ensure_rule -t filter FORWARD     "${FWD_OUT[@]}"
+    ensure_rule -t filter FORWARD     "${FWD_IN[@]}"
+    ensure_rule -t nat    POSTROUTING "${NAT[@]}"
+fi
 
 # --- Configure + start the VM through the API --------------------------------
 # Runs in the background while the jailer holds the foreground (guest console).
@@ -246,9 +250,11 @@ Launching $ID as uid $JUID (configured and started automatically)
   vsock:       $CHROOT$VSOCK_UDS  (guest CID $VSOCK_CID; host connects with "CONNECT <port>")
   machine:     $VCPU_COUNT vCPU, $MEM_SIZE_MIB MiB, track_dirty_pages=$TRACK_DIRTY, network=$NET
   lean image:  $LEAN_DEV  ($LEAN_MOUNT)
-  tap device:  $TAP_DEV (host $TAP_IP)
-  guest MAC:   $GUEST_MAC  -> guest IP $GUEST_IP
 EOF
+if [[ "$NET" != "0" ]]; then
+    echo "  tap device:  $TAP_DEV (host $TAP_IP)"
+    echo "  guest MAC:   $GUEST_MAC  -> guest IP $GUEST_IP"
+fi
 sudo "$JAILER" --id "$ID" --exec-file "$FIRECRACKER" \
     --uid "$JUID" --gid "$JGID" --cgroup-version 2 \
     -- --enable-pci

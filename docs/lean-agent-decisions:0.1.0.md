@@ -656,6 +656,7 @@ Guest MemTotal is 1991 MiB. "Used" means MemTotal minus MemAvailable. Lean proce
 - In the 2 s after `waitForDiagnostics` returned, Lean sent `workspace/inlayHint/refresh` every 0.5 s and `workspace/semanticTokens/refresh`.
 - After that it sent `workspace/semanticTokens/refresh` every 2 s, with the last one at 17.1 s.
 - Every one was answered with `null`. Why Lean keeps refreshing for about 17 s is **unverified**.
+  - **Explained later from Lean's source (2026-11-28):** the tail is largely caused by our test client. See "The refresh tail, explained from Lean's source" after D26.
 - Server-to-client requests seen in total: `client/registerCapability`, `workspace/inlayHint/refresh`, `workspace/semanticTokens/refresh`.
 
 **Findings:**
@@ -675,6 +676,10 @@ Guest MemTotal is 1991 MiB. "Used" means MemTotal minus MemAvailable. Lean proce
    - So "no `R`/`D` sample anywhere in the window" would flap, the same way zero ticks did in E1.
    - Use the CPU threshold as the computation criterion, and keep `D` as a separate disk-wait check, to be decided after E3.
 5. **For C1 (silence on the connection):** the silence window has to be longer than the roughly 17 s refresh tail after the last edit. Otherwise it never passes. A window of 30–60 s clears it.
+   - **Correction (2026-11-28): this reasoning is wrong.** A silence window only has to be longer than the longest *gap* between messages while Lean is not idle: 2.0 s observed, and set by Lean's 2000 ms refresh interval. It does not have to be longer than the whole tail.
+     - A 5 s window would simply pass about 5 s after the tail ends (about 22 s), not "never".
+     - The 30 s chosen for H2 is therefore mostly a safety margin (about 15× the largest observed gap), not a requirement.
+     - See "The refresh tail, explained from Lean's source" after D26.
 
 ### E3: waiting on disk during a cold `import Lean` (2026-11-26)
 
@@ -984,7 +989,7 @@ The orchestrator snapshots a VM only when **all** of the following hold:
     2. **Host CPU for compression.** The host compressed about 2.4–2.8 GiB/s of snapshot data in E8. How much CPU that takes was **not measured**. Frequent evictions would compete for CPU with the VMs that are still working.
     3. **Memory freed is real but short-lived if the user returns.** Eviction gives back about 740 MiB per VM as soon as Firecracker exits (E8). If the user comes back within minutes, the restore takes that memory again, and the cycle bought only the costs above.
   - **Faster than 47 s still needs faster detection,** which this decision sets aside (LSP-aware tracking plus the untested snapshot-during-the-refresh-tail experiment).
-  - **The remaining choice is a value judgment:** free RAM early (the 47 s trigger) against occasional +0.2–0.4 s on a user's return and unmeasured CPU (a memory-pressure trigger). Not decided yet.
+  - **The remaining choice is a value judgment:** free RAM early (the 47 s trigger) against occasional +0.2–0.4 s on a user's return and unmeasured CPU (a memory-pressure trigger). **Decided in D26: evict on the 47 s idle rule.**
   - **Cheap next measurement:** host CPU per eviction, recorded with E8's setup.
 - **Consequence for the eviction policy:** section 10's earlier line "evict as soon as the idle rule passes" is **revised**. A 47 s idle rule is a good *safety gate*, but eviction should be *triggered* by need, for example the host running short of memory (evict the VM idle longest), plus a long timeout for abandoned sessions. **The trigger policy itself is not decided yet.**
   - This is the rent-or-buy ("ski rental") trade-off: keep paying RAM while idle until that would cost more than the one-off write and restore.
@@ -999,6 +1004,308 @@ The orchestrator snapshots a VM only when **all** of the following hold:
   - Ski rental problem: https://en.wikipedia.org/wiki/Ski_rental_problem
   - SSD endurance (TBW) explained: https://en.wikipedia.org/wiki/Write_amplification and https://en.wikipedia.org/wiki/Flash_memory#Write_endurance
   - Data: E4 (H1 separation), E2/E3 (17 s tail), E6/E7/E9a/E11 (snapshot and restore costs).
+
+### D26. Evict as soon as the idle rule passes (~47 s after the last result) (2026-11-28)
+
+> **Partly superseded by D28 (2026-11-28):** the safety rule is now H1 + H2′. The eviction time is a separate setting, to be chosen by testing between 5 s and 40 s. D26's cost reasoning (E8 wear, accepted restore waits) still applies, scaled to the chosen time.
+
+- **Decision:** the host evicts a VM (pause, Full snapshot, stop Firecracker) as soon as the idle rule H1 + H2 holds. That is about **47 s** after Lean's last result (see D25 for the breakdown). The idle rule is both the **safety gate** and the **trigger**.
+- **Why:**
+  - **Memory is given back early.** About 740 MiB per VM returns as soon as Firecracker exits (E8). An idle VM never holds RAM for more than about 47 s.
+  - **Each eviction is cheap enough** (E8, one 1 GiB VM, Full):
+    - 0.55 s to write;
+    - **~145–170 MiB** reaching the SSD after btrfs compression;
+    - no host memory dip;
+    - 8 VMs at once: 2.9 s, then on disk in 4.3 s.
+  - **Wear is acceptable:** about 10 months of an *assumed* 300 TBW drive in the rough 50-user example (about 250 evictions per hour, about 0.9 TiB per day). Before E8's compression data it would have been about 2 months.
+  - **It is simple.** There is no second policy (memory watermarks, least-recently-used ordering, timeouts) to build and tune, so the orchestrator stays a plain "idle → evict, traffic → restore" loop, as in arch 0.2.0.
+- **Accepted costs** (from D25, "Re-weighed after E8"):
+  1. **A wait when the user returns.** Every return after ≥ 47 s idle is a restore: +16–22 ms on the next edit if the snapshot is still in the host page cache, +200–420 ms if not, and +40–140 ms right after a mass eviction (E8). A user who pauses to think for a minute will pay this regularly.
+  2. **Host CPU for compression,** which is unmeasured.
+  3. **Memory freed only briefly** when the user comes back soon.
+- **Alternative considered:** a need-based trigger, i.e. evict only under memory pressure (the VM idle longest first), plus a long timeout for abandoned sessions.
+  - It would spare most returning users the restore wait, and write far less (years of drive life).
+  - Rejected: it holds RAM for idle sessions and adds a second policy. The value judgment came down in favour of freeing RAM early.
+- **Assumptions this depends on:**
+  - btrfs with `compress=zstd` on the snapshot storage, and **Full** snapshots. Without compression, each eviction writes the full 1 GiB and the wear estimate gets about 7× worse.
+  - Sessions compress about as well as E8's fresh sessions did (unverified for long sessions).
+  - The drive's endurance is about 300 TBW (**assumed, not looked up**).
+- **Follow-ups (not done):**
+  - Look up the real TBW rating of the host drive (Micron MTFDKCD512QFM), and watch the SSD's own counter of host writes (NVMe SMART "Data Units Written", e.g. `smartctl -A /dev/nvme0` or `nvme smart-log`) to check the estimate against reality.
+  - Measure host CPU per eviction (cost 2), with E8's setup.
+  - Revisit if returning users notice the restore wait (cost 1), or if the snapshot write rate exceeds about 1 TiB per day.
+- **Supersedes:** section 10's revised line ("eviction is triggered by need") and D25's "the trigger policy itself is not decided yet".
+- **Sources:**
+  - Data: E8 results (section 10), D25 (detection breakdown and the re-weighing), E6/E7/E9a (restore penalties).
+  - NVMe SMART / health log ("Data Units Written", in units of 1000 × 512 bytes): NVM Express Base Specification, Get Log Page, SMART / Health Information, https://nvmexpress.org/specifications/ ; `smartctl(8)`: https://www.smartmontools.org/wiki/NVMe_Support
+
+### The refresh tail, explained from Lean's source (verified 2026-11-28)
+
+- **What it is:** after a file is processed, Lean keeps sending `workspace/semanticTokens/refresh` (every **2000 ms**) and `workspace/inlayHint/refresh` (every **500 ms**) to the editor.
+- **Why Lean does it:**
+  - Lean answers syntax colouring (`textDocument/semanticTokens/full`) and inline hints (`textDocument/inlayHint`) with only the part of the file processed so far: a "partial" handler. This streams results to VS Code, which does not support streamed results.
+  - To fill in the rest, Lean asks the editor to request again. A fresh file worker starts in this state too ("Emit a refresh request after a file worker restart").
+- **When it stops:**
+  - the editor sends the request again and gets a **complete** answer, i.e. the file is fully processed; or
+  - after **10 refreshes in a row with no request from the editor** (`maxSuccessiveRefreshAttempts := 10`). The source comment says this covers a user who switched files, since VS Code ignores refreshes for files it isn't showing.
+- **Why E2–E4 saw ~17 s:**
+  - Our test client answers every refresh with `null` but **never requests** colouring or hints, so Lean runs to the 10-attempt limit: up to about 20 s for colouring (10 × 2 s) and about 5 s for hints.
+  - This is consistent with the observed pattern (hints every 0.5 s early, colouring every 2 s, last at ~17 s after the result); the messages were not counted one by one.
+- **Consequences:**
+  - **With a real editor, the tail should be much shorter.** It requests colouring after a refresh, gets a complete answer once the file is done, and the refreshes stop, probably within about 2 s (**inferred, untested**).
+  - **Worst case, the tail is bounded:** about 20 s per file after the editor's last request (hard limit in the code).
+  - **The longest regular gap is 2 s,** set by the 2000 ms interval.
+  - **Lean never waits for the editor's answer to a refresh.** `sendServerRequest` returns at once, and the refresh loop discards the result (`let _ ← sendServerRequest …`). So a refresh lost across a snapshot and restore is harmless, apart from a stale entry in Lean's table of open server requests (**inferred from the source, untested**).
+- **Sources** (Lean v4.36.0, the pinned version; the files also ship in the toolchain tarball under `src/lean/Lean/Server/`):
+  - `src/Lean/Server/FileWorker.lean`: `runRefreshTasks` and the 10-attempt limit (around line 967), `sendServerRequest` (around line 541), the restart refresh (around line 464), clearing after a complete response (around line 876): https://github.com/leanprover/lean4/blob/v4.36.0/src/Lean/Server/FileWorker.lean
+  - `src/Lean/Server/FileWorker/SemanticHighlighting.lean` (2000 ms) and `src/Lean/Server/FileWorker/InlayHints.lean` (500 ms): https://github.com/leanprover/lean4/tree/v4.36.0/src/Lean/Server/FileWorker
+  - `src/Lean/Server/Requests.lean`: `RequestHandlerCompleteness.partial`, explaining the design: https://github.com/leanprover/lean4/blob/v4.36.0/src/Lean/Server/Requests.lean
+  - `src/Lean/Server/ProtocolOverview.lean`: Lean documents this as a deliberate deviation from LSP: https://github.com/leanprover/lean4/blob/v4.36.0/src/Lean/Server/ProtocolOverview.lean
+
+### Proposal: H2′, silence counted only on bytes going **into** the VM (2026-11-28; adopted as D28)
+
+- **Rule:** the VM is safe to snapshot when all of these hold:
+  - **H1:** vCPU time ≤ 10% of a core over 5 s (unchanged);
+  - **H2′:** no bytes sent **into** the VM for ≥ 5 s;
+  - **H2-out:** no bytes coming **out** of the VM for ≥ 1 s.
+- **Why it is safe:**
+  1. Lean starts work only because of input. With no input and low CPU, the work it was given is done; H1 catches long computations.
+  2. The only unprompted output is the refresh tail, and losing it across a snapshot is harmless, because Lean never waits for the answer (see above).
+  3. Bytes in flight toward Lean are covered, because H2′ counts from the last byte in.
+  4. H2-out covers output still leaving after the CPU goes quiet, such as the last diagnostics of a finished job. Refreshes come every 2 s, so a 1 s gap appears between them and the tail cannot block it.
+- **Effect:** "safe" about 5–7 s after the user's last input with a real editor, which answers refreshes by requesting again. With our test client, the `null` answers count as input, so it takes about 22 s (tail plus 5 s).
+- **The orchestrator still needs no LSP knowledge:** it only tracks byte direction and time, plus `/proc` CPU. This replaces D25's conclusion that faster detection needs LSP-aware tracking.
+- **Interaction with D26 (open question):** D26 evicts as soon as the idle rule passes. With H2′, that would evict after a 5–7 s thinking pause, so returning users would pay the restore wait far more often, and snapshot writes would multiply. If H2′ is adopted, the safety rule and the eviction time should be separate settings: for example, safe by H2′, evict after 47 s without input. Not decided.
+- **Known limitation L1 (accepted, 2026-11-28):** code that waits without using CPU can be evicted mid-wait.
+  - Examples: `IO.sleep` in an `#eval`; waiting on a child process that sleeps; blocking on a pipe or file nobody writes.
+  - The CPU is low and nothing comes in, so the rule snapshots. The current H1 + H2 rule has the same weakness once the tail ends.
+  - **Effect:** a delayed result, not lost data. The restore resumes Lean mid-wait, and a restore only happens because the user sent input, so the connection is back when the output arrives. Only output produced in the few milliseconds before the reconnect could be lost (A1).
+  - The visible symptom is a result that appears only after the user's next input. It affects only that user's own session (one VM per client).
+  - **Why accepted:** deliberately blocking code is rare in proof work, not worth designing around. Network waits are already excluded by D27.
+
+### D28. Safety rule H1 + H2′; eviction time is a separate setting, to be tested between 5 s and 40 s (2026-11-28)
+
+- **Decision:**
+  1. **Safety rule (when a snapshot is allowed):** H1 (vCPU ≤ 10% of a core over 5 s) **and** H2′ (no bytes **into** the VM for ≥ 5 s) **and** H2-out (no bytes **out of** the VM for ≥ 1 s). This replaces H1 + H2 (30 s silence in both directions).
+  2. **Eviction time (when a snapshot actually happens):** a separate setting, *T_evict* = the time since the last byte **into** the VM. It is evicted only once T_evict has passed **and** the safety rule holds.
+  3. **T_evict will be chosen by testing values between 5 s (lower bound) and 40 s (upper bound).** Until then, no default is chosen. **Update: fixed at 30 s without a test; see below.**
+- **Why:**
+  - H2′ is safe without LSP knowledge (see the proposal above): Lean starts work only because of input, H1 catches long computations, and the refresh tail is harmless to cut off because Lean never waits for refresh answers (verified in Lean's source).
+  - Separating safety from policy means the eviction time is purely a trade-off between RAM, restore waits and SSD writes. It is no longer tied to Lean quirks like the refresh tail.
+  - **Lower bound 5 s:** it equals H2′'s window, the earliest moment the safety rule can hold.
+  - **Upper bound 40 s:** just under the ~47 s of the old rule (D26), so every tested value is at least as fast as before.
+- **What the test must answer for each T_evict:**
+  - how often a user is evicted, which depends on how long users pause, and so needs a model or traces of user pauses (open: we have no real users yet);
+  - the restore wait users then pay on return: +16–22 ms warm, +200–420 ms cold (E6, E7, E9a);
+  - SSD writes per hour, at ~145–170 MiB per eviction (E8);
+  - RAM held by idle VMs;
+  - host CPU per eviction (unmeasured, D25).
+- **Update (2026-11-28): no per-user modelling for now.** The best eviction time differs for every user, depending on how long they pause. Choosing it per user, dynamically, is **out of scope for now**. A single fixed T_evict will be picked instead, within the 5–40 s range, so the user-pause model listed above is not needed.
+- **T_evict = 30 s (decided 2026-11-28).** A VM is evicted once nothing has come into it for 30 s and the safety rule holds.
+  - **Why 30 s, in the user's words:** "going to quick can make the responses feel delayed because we do have wait time for stopping and starting, and stopping to late wastes compute and memory".
+    - **Too short (towards 5 s):** most thinking pauses would trigger an eviction, so users would often pay the restore wait (+16–22 ms if the snapshot is still in the host cache, +200–420 ms if not). Snapshot writes and compression CPU would also approach the "~1 s" row of D25's wear table.
+    - **Too long (towards 40 s and beyond):** an idle VM keeps holding about 740 MiB of RAM (E8) and its share of the host for nothing.
+    - 30 s sits between the two. It is also the old H2 window, so D26's rough wear estimate (about 10 months of the assumed drive at ~47 s) shifts only somewhat towards more evictions.
+  - **A judgment call without user data.** It is one setting, easy to change once real usage is observed.
+- ~~**Still to verify:** H2′ has not been tested against a client that behaves like a real editor, i.e. one that requests colouring and hints after a refresh.~~ **Validated by E12 (2026-11-28):** 60 of 60 snapshot and restore cycles at the earliest moment the rule allows passed, for editor-like, ignoring and silent clients. E12 also found a constraint on the rule itself: **H2′'s window must stay above Lean's 3 s inlay-hint delay** (see "E12 results", finding 4).
+- **Assumptions:** D27 (no network) and the accepted limitation L1 (code that waits without CPU can be evicted mid-wait).
+- **Supersedes:** H2 (30 s silence in both directions) as the safety rule, and D26's "evict as soon as the idle rule passes" as the trigger.
+
+### D29. An eviction can be cancelled until Firecracker is shut down: resume, don't restore (2026-11-29; validated by E13: A1, A2 confirmed, A4 refuted)
+
+- **Problem:** the client can become active again while the orchestrator is evicting, after the safety rule held but before the VM is gone. The wrong response is to finish the snapshot, shut the VM down, then restore it straight away. The client pays the snapshot **and** the restore, the vsock connection is reset, the pages come back cold, and the SSD writes were for nothing.
+- **Decision:**
+  1. **The commit point is shutting Firecracker down.** Before that, the VM is still alive in memory, paused. Pausing and creating a snapshot can both be followed by a resume (`PATCH /vm {"state":"Resumed"}`).
+  2. **What to do depends on when the client's bytes arrive:**
+
+     | Bytes arrive | Action | Client's extra wait |
+     |---|---|---|
+     | before the pause | don't pause; H2′'s clock restarts, so the safety rule no longer holds | none |
+     | after the pause, before `/snapshot/create` | resume at once, skip the snapshot | ~ms |
+     | during `/snapshot/create` | let it finish (it can't be interrupted, A2), **forget** the snapshot, then **resume instead of shutting down** while deleting the snapshot concurrently (rule 4), and **reconnect vsock** (the snapshot reset it, A4) | up to ~0.5–0.9 s (E12's snapshot times) + a reconnect (~2–5 ms in E12) |
+     | after shutdown | too late: restore as normal | the snapshot (already paid) plus the restore |
+
+  3. **While the VM is not running, the orchestrator does not read from the client; it only watches the client's socket.** **Update (D31, 2026-11-29): "watches" now means it reads at most one websocket message and then stops** (see "Watching without reading" below). No queue in the orchestrator: the operating system's socket buffers are the queue, and TCP flow control slows the client down when they fill. (Final form, 2026-11-29; it replaced a queue in the orchestrator, see "How rule 3 evolved".)
+     - **Order of an eviction:** (a) stop reading from the client; (b) finish writing into the VM any chunk the relay had already read; (c) pause. After (c) the orchestrator holds no client bytes; the leftover chunk in (b) is the relay's normal copy buffer, not a queue.
+     - ~~**Watching without reading:** the orchestrator asks the OS whether the client's socket is readable (`epoll`/`poll`, or `recv` with `MSG_PEEK`). Readable means the client is active again, which triggers the cancel path in the table above; it also reveals a client that hung up. Nothing is consumed.~~
+     - **Read at most one message, then stop (replaces the line above, D31):** under a websocket library, the raw TCP socket's readability is not reliable, because the library may already hold bytes in its own buffer. So while the VM is not running, the session task polls the websocket branch only until **one** message arrives. That arrival is the "client is back" signal that triggers the cancel path or the restore. The orchestrator holds that one whole message (D30) and stops polling until the VM runs, then sends it first. A websocket close is seen the same way.
+     - **"Back on"** means either path: resumed (cancelled eviction) or restored and reconnected (completed eviction). The orchestrator then simply starts reading again. Bytes come out of the socket in the order the client sent them, so byte order is kept without any bookkeeping, and the orchestrator still never parses LSP.
+     - **Never drop client bytes, not even all of them.** The orchestrator does not know where LSP messages begin or end, so dropping bytes can cut a message: Lean then reads a `Content-Length` header and swallows part of the next message, and every later message is misread. Dropping whole messages is no better: a lost incremental `didChange` makes Lean's copy of the file differ from the editor's, and later results are silently wrong.
+     - **Bytes read after the VM runs again count as input** for H2′, so a woken VM is not evicted again straight away.
+     - **The one failure path:** if the VM never comes back (the restore fails or hangs), the orchestrator **disconnects the client after a timeout**. The editor restarts the language server and sends `didOpen` with the full text, so Lean starts consistent. A clean restart is always better than a damaged stream. The timeout value is not chosen.
+     - **Caveat:** this relies on the orchestrator being able to leave bytes unread in the client's socket. A TLS or WebSocket layer in front of the relay would already have read some bytes to decode them and would need a small buffer. ~~Not part of the current design.~~ **Update (D30):** arch 0.2.0 does use a websocket, and with one LSP message per websocket message the buffer is at most **one whole message**, never part of one, so it cannot corrupt the stream.
+     - **How rule 3 evolved (2026-11-29), in the user's words:**
+       1. "the orchestrator shouldn't send bytes into the VM after it has paused it, instead it should start queueing up the bytes and send them in when it has turned it back on": never write into a paused VM; queue in the orchestrator.
+       2. "if the clients fills the orchestrators buffer it should stop appending new bytes to the buffer, should it delete the entire buffer if this ever happens ? because we run the risk of a malformed message which my break the lean process": answered no. Never drop bytes; stop reading from the client instead (back-pressure).
+       3. "so we might not even need to queue up orchestrator messages because we can just stop reading from the socket when the sockets VM is not on": yes. The queue and its size limit are dropped; the socket is the queue.
+  4. **A snapshot taken before a resume is never restored.** Once the VM resumes, Lean's state moves on. Restoring that snapshot later would roll the user back in time (lost edits, Lean state that no longer matches the editor's). ~~Its files are deleted, or at least marked invalid, **before** the resume.~~ **Refined 2026-11-29: forget first, then resume and delete concurrently.**
+     - **Order:**
+       1. **Synchronously, before the resume:** the session moves to `Running` and its record drops the snapshot path. This is an in-memory assignment, not disk work.
+       2. **Concurrently:** `PATCH /vm Resumed` and deleting the snapshot files (with tokio, a `join!` of the API call and a `spawn_blocking` for the blocking `unlink`).
+       3. **After the resume returns:** a new vsock connection (rule 5), then reading the client again.
+     - **Why forgetting is enough:** only the orchestrator restores snapshots, only from the `Evicted` state, and only the snapshot the session's record points to. Once the record has dropped it, no code path can reach the files, whether or not they are still on disk.
+     - **Failure cases checked:**
+       - *The orchestrator crashes mid-delete:* every websocket dies with it, so every session is over anyway (sessions don't survive this, RFC 0001 non-goals). **Startup cleanup deletes every jail and restores nothing**, so it can never pick up a stale snapshot.
+       - *The delete fails* (an I/O error): the files stay, but nothing points to them. A later eviction of the same session overwrites them (Firecracker truncates existing files at `snapshot_path` and `mem_file_path`), and closing the session deletes the whole jail. The error is logged.
+       - *Firecracker still holds the files:* it doesn't; the docs say the files are released when `/snapshot/create` returns. Linux would allow unlinking an open file anyway.
+     - **Gain:** the time to delete a 1 GiB memory file on btrfs comes off the client's wait (unmeasured; E13 deleted after the resume, so its ~0.72 s does not include it).
+     - **Rejected on the way:** renaming the files before the resume (atomic, metadata only). It is unnecessary once startup cleanup restores nothing.
+     - In the user's words: "why can't we just delete the snapshot and unpause the VM at the same time using async".
+     - Firecracker's own security guidance agrees: "Create snapshot S → Resume" while S is also loaded elsewhere is its "potentially insecure" Example 2, because random seeds and tokens get used twice. Deleting S before the resume keeps us in its secure pattern (only one VM ever continues from S).
+  5. **After a resume that followed `/snapshot/create`, the old vsock connection is always discarded and a new one opened, before any client byte is sent** (added after E13). E13 showed the old connection is dead (writes fail with `EPIPE`), but the host side saw **no end-of-file within 3 s**, so the orchestrator cannot wait to be told. A resume after a pause **without** a snapshot keeps the connection (E13: 8 of 8).
+- **Why resume beats restore:**
+  - The client waits at most the remaining snapshot time, with no extra restore (+10–20 ms warm, +200–420 ms cold; E6, E7, E9a).
+  - ~~The vsock connection survives, so there is no reconnect, and no output is dropped by the agent (D13).~~ **Only true if the eviction is cancelled before `/snapshot/create`.** Creating a snapshot resets vsock in the running VM too (A4 refuted), so after a resume the orchestrator reconnects exactly as after a restore. What resume still saves: the restore itself, cold page faults, and Lean never leaving memory.
+  - No cold page faults: guest memory never left RAM.
+  - Deleting the snapshot right away can stop part of its SSD writes. E8 saw the data reach the disk ~1.4 s after the files were written, which suggests writeback lags. Unmeasured for this case.
+- **Assumptions, checked against the Firecracker v1.18.0 docs and source (2026-11-29):**
+  - **A1, resume after `/snapshot/create` is supported: confirmed (from the docs, then by E13: 8 of 8 resumed sessions gave the correct result).**
+    - `/snapshot/create` requires the VM to be `Paused` and leaves it paused; `PATCH /vm {"state":"Resumed"}` requires only `Paused`.
+    - The docs describe the effects of creating a snapshot "on the currently running microVM", i.e. one that carries on afterwards, and their security section uses "Create snapshot S → Resume" as an example flow.
+    - Not yet run by us.
+  - **A2, a snapshot cannot be cancelled once started: confirmed (from the API definition and source, then by E13: a resume sent 100 ms into the snapshot was accepted and returned 0.3–0.5 ms after the snapshot finished, 8 of 8).**
+    - The v1.18.0 API has no cancel or abort endpoint (swagger paths: `/snapshot/create`, `/snapshot/load`, `/vm`, and device config; nothing else for snapshots).
+    - The API thread hands each request to the VMM thread and **blocks until that request's result comes back** (`api_server/mod.rs`: `to_vmm_fd.write(1)` then `vmm_response_receiver.recv()`). So a `Resumed` request sent during a snapshot simply waits until the snapshot has finished.
+    - The snapshot is done by the VMM thread, which also runs the devices, so the "during" row really is "wait, then resume".
+  - ~~**A3:** what Firecracker does with bytes written to the host side of a vsock connection while the VM is paused.~~ **No longer needed (2026-11-29):** rule 3 means the orchestrator never reads from the client, and so never writes into the VM, while the VM is not running.
+  - **A4, vsock survives pause → snapshot → resume: refuted (from the docs, then by E13: the old connection was dead after 8 of 8 such resumes, and alive after 8 of 8 resumes without a snapshot).**
+    - "Creating a snapshot has some minor effects on the currently running microVM: The vsock device is reset, causing the driver to terminate connection on resumption."
+    - The reset is triggered during `SnapshotCreate` (a `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` event), not only on restore. My earlier belief that the reset was "documented only for restores" was wrong.
+    - **Consequence:** in the "during `/snapshot/create`" row the orchestrator must reconnect (`CONNECT 5000`) after the resume, as after a restore. Output Lean writes before the reconnect is dropped by the agent (D13), which E12 showed is harmless at the moment H2′ allows. A pause cancelled **before** `/snapshot/create` keeps the connection.
+- **An opportunity found while checking (not adopted, unmeasured):** v1.18.0's `/snapshot/create` has `sync_snapshot_files`, default `true`: the files are `fsync`'d before the call returns. Our scripts use the default, so E12's 0.5–0.9 s snapshot times include that wait. With `false`, the call returns once the data is in the host page cache. That would shorten the window in which a returning client has to wait (A2), and a cancelled snapshot's files could be deleted before they reach the SSD. The cost: a host crash could lose snapshots, so an evicted session would be lost. Worth measuring before deciding.
+- **How to test (a small follow-up to E12):** reuse E12's session; after the rule holds, inject an edit at each of the four moments in the table, then check that the edit gets the right `2·v` result, that the connection survives only in the "before `/snapshot/create`" rows (A4), and record the client's wait. **Built as E13** (see "E13 design").
+- **Sources:**
+  - Firecracker v1.18.0 snapshot docs (Snapshot API prerequisites, "Creating a snapshot has some minor effects on the currently running microVM", `sync_snapshot_files`, "Snapshot security and uniqueness", "Vsock device reset"): https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/snapshotting/snapshot-support.md
+  - Firecracker v1.18.0 API definition (no cancel endpoint): https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/src/firecracker/swagger/firecracker.yaml
+  - Firecracker v1.18.0 API server (one request at a time, blocking on the VMM's answer): https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/src/firecracker/src/api_server/mod.rs
+  - Firecracker v1.18.0 design doc (API, VMM and vCPU threads): https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/design.md
+
+### D30. Websocket framing: one LSP message per websocket text message, JSON body only (2026-11-29)
+
+- **Decision:**
+  - Each websocket **text** message carries exactly **one** LSP message: the JSON body, **without** the `Content-Length` header. This is the convention of `vscode-ws-jsonrpc`, used by `monaco-languageclient` and by lean4web.
+  - **Client → Lean:** for each text message, the orchestrator writes `Content-Length: <body length in bytes>\r\n\r\n` followed by the body to vsock.
+  - **Lean → client:** the orchestrator reads the header up to `\r\n\r\n`, takes `Content-Length` (ignoring any other header, such as the `Content-Type` the LSP base protocol allows), reads exactly that many bytes, and sends them as one text message.
+  - **Rejected input:** a **binary** websocket message from the client closes the session; so does a header from Lean without `Content-Length`.
+  - The orchestrator **never parses the JSON**. It only handles the LSP base protocol's header. The idle rule still only times bytes (D28), and the agent stays a pure pipe (D1).
+- **Why (the benefits, as discussed):**
+  1. **Standard browser LSP clients work unchanged.** Arch 0.2.0 assumes the browser is "a standard LSP client (an existing library can be used)", and those libraries expect one JSON message per websocket message.
+  2. **The browser needs no stream parser.** Each `onmessage` is one message, so the client only calls `JSON.parse`. A raw stream would push the chunk-boundary problems of D9 into every client.
+  3. **The orchestrator knows where messages end** (not what they mean). At an eviction it holds at most one *whole* message, never half of one (this resolves D29 rule 3's websocket caveat). When it closes a session it can stop at a message boundary. Size limits can apply per message.
+  4. **Easier to debug:** each text frame is one readable JSON message in the browser's devtools.
+  5. **It matches prior art in production** (lean4web), so its experience carries over.
+- **Costs:**
+  - A small header parser in the orchestrator, with tests.
+  - **Buffering on the way out:** a whole message from Lean must be held before it can be sent. lean4web's server clips completion results because one search "would send ~40MB of completions" (their code comment; not verified by us). So the orchestrator needs a **per-message size limit**, chosen on purpose against the websocket library's defaults. Its value is not chosen yet.
+  - RFC 0001's non-goal "never reads a message" is qualified: the orchestrator reads `Content-Length` headers, nothing else.
+- **Scope: which clients this serves.**
+  - **Browser clients connect directly:** anything built on `vscode-ws-jsonrpc` (`monaco-languageclient`, lean4web's `lean4monaco`).
+  - **Desktop editors** (VS Code, Neovim, Emacs, Helix) start a language server as a process over stdio and never dial a websocket, so they need a small local bridge with either option. With this decision the bridge converts framing (the same header logic as the orchestrator); with a raw stream a generic byte relay would have done. The LSP spec defines no websocket transport.
+  - **Lean-specific features** (infoview, goals, widgets through `$/lean/...` methods) need a Lean-aware client such as `lean4monaco` or `vscode-lean4`. The relay passes those methods through untouched.
+- **Approach considered:** **A, a raw byte stream** (any chunk of the `Content-Length` stream in a binary websocket message). The orchestrator would parse nothing, and desktop bridges would be slightly simpler. Rejected because no standard browser client speaks it, so every browser client would need custom framing code, and an eviction could hold half a message.
+- **Sources (checked 2026-11-29):**
+  - lean4web `server/index.mjs` (main at `c2868962`): `rpc.WebSocketMessageReader` / `WebSocketMessageWriter` plus `jsonrpcserver.createProcessStreamConnection(ps)` and `forward`; the completion-clipping comment: https://github.com/leanprover-community/lean4web/blob/main/server/index.mjs
+  - `vscode-ws-jsonrpc` reader (`JSON.parse(message)` per websocket message) and writer (`socket.send(JSON.stringify(msg))`), TypeFox/monaco-languageclient main at `661fa992`: https://github.com/TypeFox/monaco-languageclient/tree/main/packages/vscode-ws-jsonrpc/src/socket
+  - LSP 3.17, base protocol (header part, `Content-Length`, `Content-Type`): https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#baseProtocol
+
+### D31. The orchestrator uses tokio: one async task per session, `select!` over its sources (2026-11-29)
+
+- **Decision:**
+  - The orchestrator is written on **tokio** (async Rust), not on blocking threads as `lean-agent` is (D7).
+  - **One task per session** runs that session's state machine (`Starting` → `Running` → `Evicting` → `Evicted` → `Restoring` → `Closed`, RFC 0001).
+  - In `Running`, the task `select!`s over three sources: the next websocket message, the next bytes from vsock, and a 100 ms timer tick (the idle rule and the CPU sampler).
+  - **Concurrency inside one step** uses `join!`, for example the resume and the snapshot deletion of D29 rule 4.
+  - **Blocking work goes through `spawn_blocking`:** deleting a 1 GiB snapshot file, the reflink copy of the root filesystem, deleting jails. Reading `/proc/<pid>/task/*/stat` for H1 is small enough to do inline (to be confirmed when built).
+  - **Libraries named for M1 (not yet pinned):** `tokio-tungstenite` (websocket), `tokio::net::UnixStream` (vsock through Firecracker's Unix socket, and the Firecracker API socket), `tokio::process` (the jailer). The API client itself is the next decision.
+- **Why:**
+  - Each session must wait on several things at once: the client, Lean, a timer, Firecracker API calls, the websocket closing, and during an eviction "has the client come back?" *while* `/snapshot/create` runs.
+  - **The eviction must stop reading the client and later start again.** With blocking threads, a thread stuck in `read` cannot be interrupted, which is the lesson of D11. In tokio, the task simply stops polling that branch.
+  - Timers, concurrent steps and cancellation come with the runtime instead of being built from threads and channels.
+  - Scale was **not** the reason: threads would handle a few hundred sessions.
+- **Costs:**
+  - Async Rust is new compared with `lean-agent`'s threads (pinning, `Send` bounds, executors).
+  - **Cancel safety must be checked for every branch inside `select!`:** a future dropped halfway through can lose data (for example `read_exact` is not cancel-safe). **Unverified:** whether `tokio-tungstenite`'s `next()` is cancel-safe. It must be checked before M3 relies on it.
+- **Consequence for D29 rule 3:** "watch the socket without reading" becomes **"read at most one message, then stop"** (see rule 3's update). Checking the raw TCP socket for readability is not reliable under a websocket library, because the library may already hold bytes in its own buffer, so the socket can look empty while a message is waiting.
+- **Approaches considered:**
+  - **Blocking threads, as in `lean-agent`:** familiar, but the eviction's "stop reading, start again" needs `shutdown()` tricks on a blocked thread, plus channels between reader, timer and eviction threads. Rejected.
+  - **A hand-written `epoll` loop (mio):** all state and timers by hand, very few libraries. Rejected as the most work.
+- In the user's words: "yes lets decide the async model", then "yes record tokio as D31".
+
+### D32. The Firecracker API client is hand-written: `serde` types for only the endpoints we use (2026-11-29)
+
+- **Decision:**
+  - The orchestrator talks to Firecracker through a **small hand-written client**: `serde` structs for exactly the requests it sends, plus a minimal HTTP/1.1 exchange over `tokio::net::UnixStream` to the jail's `run/firecracker.socket`.
+  - **The subset (Firecracker v1.18.0 swagger):**
+
+    | Call | Body (`serde` struct) | Success | Used for |
+    |---|---|---|---|
+    | `PUT /snapshot/load` | `SnapshotLoadParams { snapshot_path, mem_backend: MemoryBackend { backend_type: File, backend_path }, resume_vm: true }` | `204` | starting a session from the base snapshot; restoring an evicted session |
+    | `PATCH /vm` | `Vm { state: Paused \| Resumed }` | `204` | the eviction's pause; the cancel path's resume |
+    | `PUT /snapshot/create` | `SnapshotCreateParams { snapshot_type: Full, snapshot_path, mem_file_path }` (`sync_snapshot_files` left out, so the default `true` applies) | `204` | the eviction |
+
+  - **Errors:** any status other than `204` is an error. Its body is Firecracker's `Error { fault_message }`, which the client returns as a typed error with the status and the message.
+  - **Transport, as default:** one request per connection, written by hand like `http()` in `experiments/e8.py`, which worked for every call in E7–E13: write the request line, `Content-Type: application/json`, `Content-Length` and the JSON body; read the status line and headers, then exactly `Content-Length` bytes of body. Each call gets a timeout chosen per call (the snapshot takes up to ~1 s, the others milliseconds).
+  - **Only optional fields we use are modelled.** Everything else in the spec is left out on purpose and added only when a milestone needs it. The v1.18.0 swagger file is the source the field names are copied from.
+  - The jailer is started with `tokio::process`, not through the API.
+- **Why:**
+  - The orchestrator needs **3 calls**. A library or a generated client would bring ~30 endpoints and their types, most never used.
+  - **No version lag:** the most maintained crate, `fctools` (0.7.0-alpha.2, 2026-05-11), targets Firecracker ≥ 1.14 and has no `sync_snapshot_files`; the arcbox `firecracker` crate is generated from a 1.15.0-dev spec. A hand-written subset matches v1.18.0 exactly, and grows with us.
+  - **No extra build machinery:** generating with progenitor would need converting Firecracker's Swagger 2.0 file to OpenAPI 3.0 with the Node.js tool `swagger2openapi` and patching the result (as arcbox's `fc-api/build.rs` does), plus `reqwest` as a dependency.
+  - It keeps the code we have to understand and test small, which suits a self-study project.
+- **Costs:**
+  - We maintain the structs by hand: a Firecracker upgrade means re-checking these 3 definitions against the new swagger file.
+  - The HTTP exchange is our own code. If it grows beyond the simple case (keep-alive, chunked bodies), `hyper`'s low-level `client::conn::http1` over the same `UnixStream` is the fallback, keeping the hand-written types.
+- **Approaches considered:**
+  - **`fctools`:** the most complete and most maintained Rust SDK, but alpha, behind v1.18.0, and with its own VM model on top of ours.
+  - **Generated with progenitor** from the v1.18.0 swagger: typed and never behind, but needs the Node.js conversion step and spec patches.
+  - **`firecracker` (arcboxlabs):** progenitor-generated from 1.15.0-dev; GitHub shows no license.
+  - Stale crates (`firepilot`, `firecracker-rs-sdk`, `rustcracker`, `firecracker-http-client`): no recent releases.
+- **Sources (checked 2026-11-29):**
+  - Firecracker v1.18.0 swagger (`SnapshotCreateParams`, `SnapshotLoadParams`, `MemoryBackend`, `Vm`, `Error`; `204` on success): https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/src/firecracker/swagger/firecracker.yaml
+  - `fctools`: https://github.com/rust-firecracker/fctools ; crates.io: https://crates.io/crates/fctools
+  - arcbox `firecracker-client` (progenitor + `swagger2openapi` in `fc-api/build.rs`): https://github.com/arcboxlabs/firecracker-client
+  - progenitor: https://github.com/oxidecomputer/progenitor
+- In the user's words: "yeah lets do a hand written client with serde so we can have the ability to focus on the subset of the API we need to work with".
+
+### D33. One production build entry point: a wrapper over one setup script with a mode, then the base snapshot (2026-11-30, planned after M1)
+
+- **Decision:**
+  - A host goes from bare to "ready to serve" with **one command**, a thin wrapper that runs two things in order and stops at the first failure:
+    1. the VM setup script in production mode (check, fetch, install, Lean image, agent image, rootfs);
+    2. `sudo python3 -I scripts/build-base-snapshot.py` (M1a), as the last stage.
+  - **One setup script with a mode, not a second copy.** `scripts/setup-dev-vm.sh` becomes `scripts/setup-vm.sh --dev | --prod` (or keeps its shared stages in a file that both variants `source`). Only the stages that differ are separate.
+  - **The base snapshot stage is skipped when nothing changed:** the wrapper records the hashes of the snapshot's inputs (kernel, rootfs, `lean.ext4`, `app.ext4`, Firecracker binaries) in a manifest next to `/srv/jailer/shared/base/` and rebuilds only when they differ, the same way `setup-dev-vm.sh` already skips verified downloads.
+  - **Scheduled after M1.** M1a is unchanged: the build script becomes the wrapper's last stage as specified.
+- **Production gaps the `--prod` mode has to close:**
+  1. **No SSH key in the rootfs.** `setup-dev-vm.sh` bakes a throwaway root key into the image. The VMs have no network (D27), so it is unreachable today, but a production image must not carry a login key.
+  2. **Our own kernel and rootfs**, or at least pinned and documented ones, instead of Firecracker's CI demo artifacts.
+  3. **Building `lean-agent` and packing `app.ext4`** as a stage. Today `app.ext4` is installed by hand.
+  4. **Automatic snapshot rebuilds** through the input manifest above, instead of the manual rule "rebuild whenever the kernel, rootfs, agent, Lean or Firecracker change".
+- **Why:**
+  - One command makes a host reproducible and makes the snapshot's dependency on every other artifact explicit: it is built last because it captures all of them.
+  - **Why not one merged script:** the stages run differently. Setup runs as the user with `sudo` for single steps and mostly calls other tools (bash fits). The snapshot stage runs as root and speaks HTTP and vsock (Python fits). The wrapper keeps each in the language that suits it.
+  - **Why not a separate production copy of the setup script:** the dev and production variants share about 90% (hash-checked downloads, installing Firecracker, the Lean image, fstab, `mount-lean`, the systemd units and the overcommit sysctl). Two copies would drift, and a fix that lands in only one shows up as a production VM that behaves differently from the tested one.
+  - **Why not port the setup script to Python:** it is mostly calls to `curl`, `sha256sum`, `tar`, `unsquashfs`, `mkfs.ext4`, `install` and heredocs that read exactly like the guest's files. A port would wrap each in `subprocess.run` for no gain and risk untested regressions.
+- **Costs:**
+  - The path `/srv/jailer/shared` is written in both bash and Python. Nothing else is: trail entry 86 gave the Lean image the stable name `lean.ext4`, and trail entry 88 moved the kernel and rootfs into `shared/`. With two scripts this is manageable; if it starts to hurt, a small shared file of paths read by both fixes it.
+- In the user's words: "Ideally we should have a single production build script that installs and setups everything including the base snapshot", then "maybe the production build script should just be a wraper script that calls a production variation of setup-dev-vm.sh then calls build-base-snapshot.py".
+
+### D27. Production VMs have no network device; the host never listens for guest-initiated vsock (2026-11-28)
+
+- **Decision:**
+  - Production VMs get **no virtio-net interface**, as with `NET=0` in E7–E11. Client code cannot reach the network.
+  - The orchestrator never creates host-side listeners for **guest-initiated** vsock connections. vsock stays host-initiated only (`CONNECT <port>` from the host, as now).
+- **Why:**
+  - Lean's `#eval` runs arbitrary IO, and Lean has no switch to forbid it, so "not allowing networking code" can only be enforced below Lean, by not giving the VM a network.
+  - A network call then fails quickly instead of hanging, which removes one class of waiting without CPU (L1).
+  - It also removes the network as an attack and abuse path (scanning, exfiltration, botnet use).
+  - Firecracker forwards a guest-initiated vsock connection to port P to a host Unix socket named `<uds_path>_P`, but only if something listens there. Never creating such sockets keeps vsock a one-way door.
+- **Consequences:**
+  - `scripts/boot-dev-vm.sh` keeps `NET=1` as its default for development (SSH into the guest). Production must use the equivalent of `NET=0`.
+  - Anything the guest needs (the Lean toolchain, the agent) must be on its images in advance (D16, D18, D22).
+- **Sources:**
+  - Firecracker v1.18.0 vsock docs, host-initiated vs guest-initiated connections: https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/vsock.md
+  - Firecracker v1.18.0 network setup (what `NET=0` leaves out): https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/network-setup.md
 
 ## 10. Snapshot and restore cost
 
@@ -1063,6 +1370,7 @@ The orchestrator snapshots a VM only when **all** of the following hold:
 
 - Because a restore adds at most about 0.2 s to the next result, the system can afford to **evict as soon as the idle rule passes** (H1 + H2). There is no need for a long grace period.
   - **Revised by D25 (2026-11-26):** this counted only the user's latency, not the cost of each eviction (about 1 GiB written per cycle, SSD wear). The idle rule is now a safety gate; eviction is triggered by need (memory pressure, a long timeout).
+  - **Settled by D26 (2026-11-28):** after E8 showed each eviction writes only about 145 MiB, the original approach was chosen after all: evict as soon as the idle rule passes. The reasoning and the accepted costs are recorded in D26.
 - The idle rule's own delay is dominated by H2's 30 s, which is needed because of Lean's roughly 17 s refresh tail.
 - **Open questions:**
   - the restore penalty for heavy sessions (with `import Lean` open);
@@ -2221,6 +2529,247 @@ So the restore saves at most the boot and configuration phases. Both paths still
 - Firecracker v1.18.0 snapshot docs: https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/snapshotting/snapshot-support.md
 - `/proc/diskstats` fields: https://docs.kernel.org/admin-guide/iostats.html
 
+### E12 design: validating the H2′ safety rule (designed and run 2026-11-28; see "E12 results")
+
+**The question.** D28 adopted a new safety rule, H1 + H2′ + H2-out, justified only by reading Lean's source. **Is it actually safe to snapshot at the earliest moment that rule allows,** and how soon after the user's last input is that moment, for different kinds of editor?
+
+**Why it matters.**
+- D28 relies on three claims, none tested:
+  1. Lean only starts work because of input.
+  2. Cutting the refresh tail short is harmless, because Lean never waits for refresh answers.
+  3. 1 s of outbound quiet is enough to catch output that is still leaving.
+- If any of them is wrong, a restored session could hang or silently miss results. That would break the core promise of arch 0.2.0 (transparent suspend and resume).
+- E12 tests the rule at its **earliest** moment, which is stricter than D28's 30 s eviction time. If it is safe at the earliest moment, it is safe at 30 s.
+
+#### Background: the terms used below
+
+- **Editor-like client:** behaves like VS Code with the file visible. When Lean sends `workspace/semanticTokens/refresh` or `workspace/inlayHint/refresh`, it answers `null` **and then re-requests** `textDocument/semanticTokens/full` or `textDocument/inlayHint`. Once Lean's answer is complete, Lean stops refreshing (see "The refresh tail, explained from Lean's source").
+- **Ignoring client:** answers refreshes with `null` but never re-requests, like a VS Code tab that is not visible. This is what all earlier experiments did. Lean refreshes until its 10-attempt limit (up to ~20 s).
+- **Silent client:** never answers refreshes at all. This is the harshest case for the claim "Lean never waits for refresh answers".
+- **Reconnect delay:** the time between the restore and the client's reconnect. Messages Lean sends in that gap are dropped by the agent (D13), so a delay makes sure that cut-off refreshes are really lost.
+- **T_safe:** the time from the last byte **into** the VM until H1 + H2′ + H2-out all hold.
+
+#### Hypotheses (written before running)
+
+- **Q1, all three clients are safe:** after every snapshot and restore, edits are processed with correct results, and colouring, hint and hover requests are answered. No errors, and no request is left unanswered.
+- **Q2, T_safe depends on the client** (inferred from the source):
+  - editor-like: **~6–8 s** (the tail stops about 2 s after the result, then 5 s of no input);
+  - ignoring: **~22–25 s** (its `null` answers count as input until the tail ends at ~17–20 s);
+  - silent: **~6–7 s** (no input at all; H2-out waits until the 0.5 s hint refreshes stop, then finds a 1 s gap between the 2 s colouring refreshes).
+- **Q3, repeated cycles are fine:** 5 snapshot and restore cycles in a row on the same session behave like the first one.
+
+#### Setup
+
+| Item | Value |
+|---|---|
+| VM | 1024 MiB, 2 vCPU, `NET=0` (D27), `LEAN_DEV=pmem`, overcommit 1. Launched by the script (like E8/E11), Lean image warm |
+| Session | `initialize`, then the `import Lean` document (the heavy session), then edits. Each edit changes `def h{v} : Nat := {v}` / `#eval h{v} * 2`, so every version has a known, checkable result (`2·v`) |
+| Clients | editor-like, ignoring, silent (above). The script is the only path to the VM, so it is the relay and sees every byte with its direction and time, exactly as the orchestrator would |
+| Reconnect delay | 0 s (immediate) and 3 s (cut-off refreshes are definitely dropped) |
+| Rule | evaluated every 100 ms: H1 from the `fc_vcpu` threads' CPU ticks over the last 5 s (≤ 50 ticks); H2′ ≥ 5 s since the last byte in; H2-out ≥ 1 s since the last byte out. The moment all three hold: pause + Full snapshot immediately |
+| Cycles | per condition, one session with **5 cycles**: edit → wait for the rule → snapshot → stop → restore (into the other of two jailer ids) → reconnect after the delay → verify, where the verification edit starts the next cycle |
+| Repeats | 2 sessions per condition, interleaved: 3 clients × 2 delays × 2 = 12 sessions, 60 snapshot and restore cycles. About 15–25 min (estimate) |
+
+#### Verification after every restore (pass or fail)
+
+1. **The next edit is processed:** `waitForDiagnostics` for the new version returns within 30 s, and the diagnostics contain the `#eval` result `2·v` for **that** version.
+2. **Requests are answered:** `textDocument/hover` on `h{v}`; for the editor-like client also `textDocument/semanticTokens/full` and `textDocument/inlayHint`. Each gets a response, not an error, within 10 s.
+3. **No error signals:** no LSP error responses, no `textDocument/publishDiagnostics` mentioning a crashed or restarted worker, and no agent errors on the guest console.
+4. A cycle passes only if 1–3 hold. **H2′ is validated if all 60 cycles pass.**
+
+#### Measured
+
+- Per cycle:
+  - **T_safe**, and the moment each condition (H1, H2′, H2-out) first held;
+  - the last message Lean sent before the snapshot, with its type;
+  - the number of refresh requests before the snapshot, and the number received after the reconnect (shows whether the tail was cut and resumed);
+  - snapshot time, restore load time, and the time of the verification edit.
+- Per condition: pass count, and T_safe median (min–max).
+
+#### Output and effects
+
+- **Scripts (built 2026-11-28):**
+  - `experiments/run-e12.sh` (root): preconditions, one cache drop plus warming the image, the session loop, a line per cycle, the report.
+  - `experiments/e12.py`:
+    - `session <client> <delay> <repeat>` runs one session of 5 cycles and prints one JSON line per cycle;
+    - `report` writes the report;
+    - `summarize` prints the per-cycle lines.
+  - `e12.py` reuses E8's VM plumbing (`stage`, `launch`, `configure_cold`, the snapshot calls) by importing `e8.py`.
+  - All three clients send the same `initialize` capabilities (refresh support for semantic tokens and inlay hints), so only their behaviour differs.
+  - Tested before the first real run against a fake LSP server on a Unix socket: the CONNECT handshake, the three client behaviours, the result check and the report. Then run for real on 2026-11-28 (see "E12 results").
+- **Usage:** `sudo experiments/run-e12.sh` (2 repeats, 60 cycles); `sudo experiments/run-e12.sh 1` (30 cycles); `sudo experiments/run-e12.sh 1 editor` (smoke test, 10 cycles).
+- **Raw data:** `experiments/results/e12-20261128-232618/` (`report.md`, `cycles.jsonl`, a full message log per session with time, direction and method, guest consoles).
+- **Effects outside the repo:** jailer chroots `vm1` and `vm1r` under `/srv/jailer/firecracker/` are recreated, with a 1 GiB snapshot at a time; the host page cache is dropped once at the start.
+
+#### What it does not cover
+
+- Real editors, i.e. VS Code or a browser client. The editor-like client imitates their refresh behaviour, but not everything they send.
+- Code that waits without using CPU (the accepted limitation L1).
+- Many VMs at once (E8 covered eviction cost; this is about correctness).
+
+#### Sources
+
+- Lean v4.36.0, `src/Lean/Server/FileWorker.lean` (refresh loop, `sendServerRequest`): https://github.com/leanprover/lean4/blob/v4.36.0/src/Lean/Server/FileWorker.lean
+- LSP 3.17: `workspace/semanticTokens/refresh`, `textDocument/semanticTokens/full`, `workspace/inlayHint/refresh`, `textDocument/inlayHint`, `textDocument/hover`: https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/
+- Firecracker v1.18.0 snapshot docs (vsock reset on restore): https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/snapshotting/snapshot-support.md
+
+### E12 results: H2′ is safe at its earliest moment (run 2026-11-28)
+
+**Verdict: 60 of 60 snapshot and restore cycles passed, with 0 session errors.** Every restore was followed by a correct `#eval` result for the new version, a hover answer and, for the editor-like client, colouring and hint answers. No LSP errors, and no crashed or restarted worker. Raw data: `experiments/results/e12-20261128-232618/` (`report.md`, `cycles.jsonl`, one message log per session).
+
+#### Results per hypothesis
+
+| Hypothesis | Prediction | Measured | Verdict |
+|---|---|---|---|
+| **Q1**, all three clients are safe | every cycle passes | 60 of 60 (10 per client × delay) | **confirmed** |
+| **Q2**, time from the edit to the snapshot, editor-like | ~6–8 s | **5.75 s** after an edit (all 16 edit cycles); 7.0 s after opening the file | confirmed, slightly faster than predicted |
+| **Q2**, ignoring | ~22–25 s | **25.1–25.2 s** after opening the file; **5.25 s** after an edit | **half wrong**: the long tail follows only opening the file, not edits (finding 2) |
+| **Q2**, silent | ~6–7 s | 5.24–7.17 s | confirmed |
+| **Q3**, repeated cycles behave like the first | yes | all 5 cycles per session passed; cycles 2–5 are nearly identical to each other | **confirmed** |
+
+The report's "T_safe" column counts from the last byte **in** (any byte, including `null` answers to refreshes), so it is 5.0–5.7 s by construction. The "time from the edit" above counts from the user's `didChange` instead, which is what Q2 predicted. It was computed afterwards from the message logs: snapshot moment = last byte in + T_safe.
+
+#### Timings per cycle (all 60)
+
+| Step | Measured |
+|---|---|
+| Pause + Full snapshot (one VM, 1024 MiB) | 498–937 ms |
+| Restore (`/snapshot/load`) | 5.7–11.6 ms |
+| Reconnect (vsock `CONNECT`) | 1.3–4.5 ms |
+| Verifying edit (`didChange` → diagnostics with the result) | 215–221 ms |
+| H1 ticks over the last 5 s when the rule held | 1–7 after an edit; **43–49** in the first cycle after opening the file (limit 50) |
+| Messages between the final check and the pause | 0 in, 0 out (all 60) |
+
+The verifying edit always takes ~218 ms, no matter how many restores came before it. Almost all of that is Lean's own 200 ms debounce before it reports diagnostics (`server.reportDelayMs`, default 200), so the restore added nothing visible to the next edit.
+
+#### Findings
+
+1. **Cutting the refresh tail is harmless, and the tail survives a restore.** The silent client never answers refreshes, so its unanswered refresh requests are output only. The rule fired mid-tail (**~1.0–1.1 s after the last refresh**, i.e. H2-out was the last condition to hold) in cycles 1–3 of every silent session. In the message log, the same 10 + 10 refresh attempts that Lean starts when the file opens **continue after each restore** (ids 0–19, spread over cycles 1–4). The guest's clock stops while the VM is paused, so Lean's refresh timers simply carry on. Every one of those cycles passed, which confirms D28's claim that Lean never waits for refresh answers.
+2. **Refreshes come from two places only, and edits are not one of them (correction to Q2).** In Lean v4.36.0's `FileWorker.lean`:
+   - **When a file worker starts**, both partial handlers (`semanticTokens/full`, `inlayHint`) are armed for a refresh: "Emit a refresh request after a file worker restart." This is the 20-request tail (10 attempts per handler) that the ignoring client answers for ~20 s after opening the file.
+   - **After a partial (incomplete) response** to `semanticTokens/full` or `inlayHint`, the handler is re-armed. Any request to that handler disarms it.
+   - The ignoring and silent clients never send those requests, so **edits start no new tail for them**. My Q2 prediction (22–25 s after every edit for the ignoring client) assumed each edit starts a tail; it does not. So the ignoring client is slow to evict only right after opening a file.
+3. **The editor-like client gets exactly one refresh per edit.** Lean answers the first `inlayHint` after an edit with the old hints, marked incomplete. 0.5 s later it sends `workspace/inlayHint/refresh`, the client re-requests, and Lean holds that answer until 3 s after the edit. Once the complete answer is out, no more refreshes. The last byte in is the re-request (~0.73 s after the edit), so the snapshot moment is ~0.73 + 5.02 ≈ **5.75 s** after the edit, in all 16 edit cycles.
+4. **A new constraint: H2′'s window must stay above 3 s.** In `InlayHints.lean`, Lean deliberately **delays inlay hints until 3000 ms after the last edit** ("We delay sending inlay hints by 3000ms to avoid inlay hint flickering on the client"). During that wait, an `inlayHint` request is in flight while Lean uses **no CPU and sends nothing**. So H1 and H2-out cannot see it; only H2′'s window covers it. In E12 the re-request came at ~0.7 s and was answered at ~3.0 s, i.e. **2.3 s of hidden waiting**, inside H2′'s 5 s (that gap is the "since out 2.74 s" in the report: 5.02 − 2.28). With an H2′ window under ~3 s, a snapshot could land while that answer is still pending. The 5 s lower bound of D28 already respects this, with ~2 s of margin; T_evict = 30 s is far above it.
+5. **H1 nearly blocked the first cycle.** Right after opening `import Lean`, the editor-like client's VM still used 43–49 ticks over 5 s (limit 50) when the rule held. After edits it was 1–7. So right after opening a large import, H1 can hold the snapshot back by a few seconds. This is the intended behaviour, and it is irrelevant at T_evict = 30 s.
+6. **The reconnect delay made no difference.** 0 s and 3 s gave the same pass rate and timings. With the 3 s delay, refreshes sent during the gap were dropped by the agent (D13) without any effect.
+
+#### What this means for the design
+
+- **D28 is validated as the safety rule.** At its earliest moment it was safe for all three client behaviours, and production evicts much later (T_evict = 30 s), which is only safer.
+- **H2′ needs no LSP knowledge**, as D28 claimed: the relay only timed bytes in each direction, without parsing messages, and that was enough. (E12's relay did parse messages, but only to log and verify them, not for the rule.)
+- **New constraint recorded on D28:** H2′'s window must stay above Lean's 3 s inlay-hint delay (finding 4). If a future Lean version raises `inlayHintEditDelayMs`, the window must follow.
+- **The old 47 s comes mostly from the ignoring client's startup tail.** That tail exists only after opening a file, and with H2′ it is irrelevant at T_evict = 30 s.
+
+#### Limits of this result
+
+- **Clients are imitations.** VS Code and browser clients may send other requests (code actions, document symbols, `$/lean/rpc`) that E12's clients do not.
+- **The "refreshes during verify" measure is too narrow.** It counts only the ~0.2 s verifying edit, so its 0 says nothing. Finding 1 relies on the message logs instead.
+- **A pending request at snapshot time was never tested,** because H2′'s 5 s window always outlasted Lean's 3 s hint delay. What happens to an answer that leaves Lean while the client is disconnected is D13's job (the agent drops it), and is not checked here.
+- **One VM at a time,** with a warm Lean image. Many VMs at once were E8's question.
+- **Code that waits without CPU** (L1) was not tested, as planned.
+
+#### Sources
+
+- Lean v4.36.0 `src/Lean/Server/FileWorker.lean`: refresh armed at worker start ("Emit a refresh request after a file worker restart"), re-armed after incomplete responses (`emitResponse`), disarmed by requests (`handleRequest`), `runRefreshTasks` and `maxSuccessiveRefreshAttempts := 10`, `server.reportDelayMs` default 200: https://github.com/leanprover/lean4/blob/v4.36.0/src/Lean/Server/FileWorker.lean
+- Lean v4.36.0 `src/Lean/Server/FileWorker/InlayHints.lean`, `inlayHintEditDelayMs := 3000`: https://github.com/leanprover/lean4/blob/v4.36.0/src/Lean/Server/FileWorker/InlayHints.lean
+- LSP 3.17, `workspace/inlayHint/refresh` and partial results: https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/
+
+### E13 design: cancelling an eviction when the client comes back (designed, built and run 2026-11-29; see "E13 results")
+
+**The question.** D29 says an eviction can be cancelled up to the moment Firecracker is shut down: resume, don't restore. Its assumptions were checked only on paper (A1, A2 confirmed and A4 refuted from the Firecracker v1.18.0 docs and source). **Does it work on a real VM, and what does the client actually wait at each moment?**
+
+#### Hypotheses (written before running)
+
+- **H-A1, resume after a snapshot works:** after `/snapshot/create` + `PATCH /vm Resumed`, the same Lean session carries on. The client's next edit gets the correct result for its version, with no restore.
+- **H-A2, a resume sent during a snapshot waits for it:** a `Resumed` request sent ~100 ms into `/snapshot/create` is neither rejected nor run early. It returns only after the snapshot has finished.
+- **H-A4, vsock:** the connection **survives** a pause that is cancelled before `/snapshot/create`, and is **closed by the guest** after a resume that follows a snapshot (A4 refuted). A reconnect then works, as after a restore.
+- **H-wait, client waits** (from the edit's arrival until the VM runs again): `paused` ~1–10 ms; `during` the rest of the snapshot, ~0.4–0.8 s; `shutdown` the staging + launch + restore, ~tens of ms (warm). After that, every moment adds the ~218 ms edit (E12).
+
+#### Setup
+
+| Item | Value |
+|---|---|
+| VM | as E12: 1024 MiB, 2 vCPU, `NET=0`, `LEAN_DEV=pmem`, Lean image warm |
+| Session | as E12: `initialize`, open `import Lean`, then edits with a checkable `#eval` result (`2·v`) |
+| Clients | editor-like and silent (the two extremes from E12); 2 sessions each |
+| Cycles | 6 per session: each moment twice, interleaved (`paused`, `during`, `shutdown`, …). 4 sessions → **24 cycles, 8 per moment** |
+| Start of each cycle | wait until H1 + H2′ + H2-out hold (as E12), then pause |
+| `paused` | the client's edit arrives 50 ms after the pause → `PATCH /vm Resumed` at once → send the edit on the **old** connection if it is still open |
+| `during` | `/snapshot/create` starts; the edit arrives 100 ms later; a `Resumed` request is sent **at once, concurrently** (the A2 probe). The snapshot files are then deleted; the old connection is watched for up to 3 s for a close, then the script reconnects |
+| `shutdown` | the full eviction (snapshot, shutdown), then the edit arrives → restore into the other jailer id → reconnect (the comparison; same as E12) |
+| Holding the edit | the edit is generated at the arrival moment but only sent once the VM runs again (D29 rule 3) |
+
+#### Measured
+
+- Per cycle: pass (correct `2·v`, hover, and for the editor-like client semantic tokens and inlay hints; no LSP errors); whether the old connection was reused, or closed and after how long; reconnect time; **client wait** from the arrival until the VM runs, and until the result; snapshot and load times.
+- A2 probe: whether the concurrent resume was accepted or rejected, and when it returned relative to the snapshot's end.
+
+#### Differences from production, on purpose
+
+- **Rule 4's order:** in `during`, the test deletes the snapshot **after** the resume, because the A2 probe sends the resume while the snapshot is still running. The orchestrator would wait for the snapshot, delete it, then resume. Nothing in the test ever restores that snapshot, so the result is not affected.
+- The test script is client, relay and orchestrator in one process. It "stops reading from the client" by simply not generating the edit before the arrival moment.
+
+#### Output and effects
+
+- **Scripts (built 2026-11-29):** `experiments/run-e13.sh` (root; usage `sudo experiments/run-e13.sh` for 24 cycles, ~8–12 min (estimate); `sudo experiments/run-e13.sh 1 editor` for a 6-cycle smoke test) and `experiments/e13.py` (`session`, `report`, `summarize`). It reuses E12's relay, verification and CPU sampler, and E8's VM plumbing.
+- Tested before the first real run against a fake agent on a Unix socket (close detection, reconnect, report). Then run for real on 2026-11-29 (see "E13 results").
+- **Raw data:** `experiments/results/e13-20261129-010542/` (`report.md`, `cycles.jsonl`, message logs, guest consoles).
+- **Effects outside the repo:** jailer chroots `vm1` and `vm1r` are recreated, with a 1 GiB snapshot at a time; the host page cache is dropped once at the start.
+
+#### What it does not cover
+
+- A client returning **before** the pause (D29's first row): nothing is paused, so there is nothing to test beyond the relay's ordering.
+- `sync_snapshot_files: false` (D29's unadopted opportunity).
+- Many VMs, real editors, and code that waits without CPU (L1), as in E12.
+
+#### Sources
+
+- Firecracker v1.18.0 snapshot docs: https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/snapshotting/snapshot-support.md
+- Firecracker v1.18.0 API server: https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/src/firecracker/src/api_server/mod.rs
+
+### E13 results: cancelling an eviction works; resume needs a fresh connection (run 2026-11-29)
+
+**Verdict: 24 of 24 cycles passed, with 0 session errors.** At every moment the client's held edit got the correct `#eval` result for its version, plus a hover answer (and colouring and hint answers for the editor-like client). Raw data: `experiments/results/e13-20261129-010542/`.
+
+#### Results per hypothesis
+
+| Hypothesis | Prediction | Measured | Verdict |
+|---|---|---|---|
+| **H-A1**, resume after a snapshot keeps the Lean session | correct results, no restore | 8 of 8 `during` cycles correct, same session | **confirmed** |
+| **H-A2**, a resume sent during a snapshot waits for it | not rejected, returns after the snapshot | accepted 8 of 8; returned **0.3–0.5 ms** after the snapshot finished | **confirmed** |
+| **H-A4**, vsock: survives a pause without snapshot, dead after a snapshot | survives / closed by the guest | survives 8 of 8 / **dead 8 of 8, but not closed** (see finding 1) | confirmed, with a twist |
+| **H-wait**, `paused` | ~1–10 ms until the VM runs | **0.9–1.3 ms** | confirmed |
+| **H-wait**, `during` | ~0.4–0.8 s | **478–569 ms** (median 516) | confirmed |
+| **H-wait**, `shutdown` | ~tens of ms | **176–292 ms** | **wrong**: staging and launching the new jail dominate (finding 3) |
+
+#### What the client really waits (from its edit's arrival to the result)
+
+The report's "until result" column includes waits that only the test has: 300 ms (`paused`) or 3 s (`during`) spent watching the old connection for a close. Without them:
+
+| Moment | VM running again | + reconnect | + edit | **Real wait** |
+|---|---|---|---|---|
+| `paused` (cancelled before the snapshot) | ~1 ms | none (old connection kept) | ~205 ms | **~0.21 s** |
+| `during` (cancelled during the snapshot) | ~516 ms | ~1 ms | ~205 ms | **~0.72 s** |
+| `shutdown` (arrived after the eviction) | ~281 ms | ~2 ms | ~218 ms | **~0.50 s** |
+| *`during`, if not cancelled* (estimate: rest of snapshot + shutdown + restore) | *~516 + ~281 ms* | *~2 ms* | *~218 ms* | ***~1.0 s*** |
+
+So cancelling during a snapshot saves ~0.3 s compared with finishing the eviction and restoring (the last row is an estimate built from the other rows, not measured).
+
+#### Findings
+
+1. **After a snapshot, the old connection is dead but does not say so.** In all 8 `during` cycles, the host side saw **no end-of-file within 3 s** of the resume, yet the first write failed with `EPIPE` (broken pipe), and a new connection worked at once (0.8–1.0 ms). So the orchestrator cannot wait for a close: after any resume that followed `/snapshot/create`, it must open a new connection before sending anything (**D29 rule 5**). A likely explanation is that Firecracker shuts down only one direction of its host-side socket when the guest drops the connection; that is **not verified**.
+2. **A resume sent during a snapshot is queued, not rejected.** It returned 0.3–0.5 ms after the snapshot finished. So the orchestrator can send the resume the moment the client returns; it never needs to poll. (Rule 4 still asks it to delete the snapshot first, so in production it waits for the snapshot anyway.)
+3. **The restore path is dominated by staging the jail, not by loading.** `/snapshot/load` took 6.5–11.7 ms, but the VM ran only 176–292 ms after the client's arrival. The rest is preparing the jail: deleting the previous jail (which still holds a 1 GiB snapshot), hard-linking the snapshot files, reflink-copying the root filesystem, and launching the jailer. **Correction (2026-11-29):** I first wrote that a pre-started Firecracker could remove most of it, but E11 measured the launch (jailer → API socket) at only ~10 ms, so the time is most likely in deleting and preparing the jail. The split between those steps was not measured. Preparing jails ahead of time is the more likely fix; not designed yet.
+4. **An edit after a resume is ~13 ms faster than after a restore** (204–207 ms vs 217–220 ms). After a restore, guest memory is mapped from the snapshot file and pages are faulted in on first touch. After a resume, they never left RAM.
+5. **The snapshot in `during` took ~100 ms longer** (578–669 ms vs 476–511 ms in `shutdown`). Possibly the concurrent API request; not investigated.
+
+#### Limits
+
+- The edit's arrival moment was fixed (50 ms after the pause, 100 ms into the snapshot). Arrivals near the very end of a snapshot were not tested.
+- One VM at a time, warm Lean image, imitated clients (as E12).
+- The cause of the missing end-of-file (finding 1) is not verified.
+
 ## 11. Decision trail: the questions that drove each step
 
 This section records **the prompts that led to each insight or decision**, quoted verbatim (typos included), in the order they were asked. It is meant to recover the line of thinking at each point: what was being wondered about, and what it changed. Every entry has:
@@ -2429,9 +2978,165 @@ The exchanges come from one Claude Code session spanning 2026-11-21 to 2026-11-2
       - Wear is no longer the main cost, and the 47 s rule is defensible as the eviction trigger itself.
       - Three costs remain: restore latency on return, unmeasured host CPU for compression, and memory that is only briefly freed if the user returns soon.
       - The trigger choice stays open as a value judgment. See D25, "Re-weighed after E8".
+57. **Prompt:** "I want to evict on the 47 s idle"
+    - **Context:** after E8 and the re-weighing in D25, the eviction trigger was the open value judgment: free RAM early, or spare returning users the restore wait and write less.
+    - **Led to:** **D26**. Evict as soon as the idle rule passes (about 47 s), with the idle rule as both safety gate and trigger.
+      - Accepted costs: the restore wait on return, unmeasured compression CPU, and memory freed only briefly.
+      - It depends on btrfs compression and Full snapshots.
+      - Follow-ups: check the drive's real TBW and SMART write counter, and measure CPU per eviction.
+58. **Prompts:** "break down why the orchestrator has to wait 47s to ensure a VM is idle", then "what is lean refresh tail"
+    - **Led to:** two findings.
+      - **A correction:** about 28 of the 47 s is margin. A silence window only has to exceed the longest gap between messages (2 s), not the whole tail, so E2 finding 5's "otherwise it never passes" was wrong.
+      - **The tail explained from Lean's source:** "partial" handlers for colouring and hints, refreshed every 2 s / 0.5 s until the editor gets a complete answer or 10 attempts pass. Our client never requests, so it ran to the limit (~17–20 s).
+    - See "The refresh tail, explained from Lean's source".
+59. **Prompt:** "can the orchestrator just keep track of how long it has been since the last message was sent into the VM and check if the vcpus are below a 'not working' threshold"
+    - **Led to:** the H2′ proposal: inbound-only silence ≥ 5 s, plus H1, plus 1 s of outbound quiet. About 5–7 s with a real editor, still LSP-agnostic.
+      - It is backed by the source finding that Lean never waits for refresh answers.
+      - It raises the open question of separating the safety rule from D26's eviction time.
+60. **Prompts:** "your thrid case " for example an #eval that sleeps or waits on a network call" shouldn't be an issue because we are not going to allow clients to run networking code and we are not providing the VM with network access, does this fix the issue ?", then "I don't think a user doing #eval sleep is common enough for use to worry about this issue so we should "accept it as a known limitation rather than design around it""
+    - **Led to:**
+      - **D27:** no network device in production, and no guest-initiated vsock listeners on the host. "Not allowing networking code" can only be enforced below Lean.
+      - **Known limitation L1, accepted:** code that blocks without CPU (sleeps) can be evicted mid-wait. The result is delayed until the user's next input, not lost.
+61. **Prompt:** "yes adopt H2′ and we can test different eviction times with a lower bound of 5s and a upper of 40s"
+    - **Led to:** **D28**.
+      - The safety rule becomes H1 + H2′ (+ 1 s outbound quiet).
+      - The eviction time T_evict becomes a separate setting, to be chosen by testing between 5 s and 40 s.
+      - D26 is partly superseded: its cost reasoning stays, its trigger does not.
+    - The test still needs a model of user pauses, and a validation of H2′ with an editor-like client.
+62. **Prompt:** "yes the best stop time is different for every user so for now we can just pick a number because modeling each user dynamically is out of scope for now"
+    - **Led to:** an update to D28. Per-user, dynamic eviction times are out of scope for now; one fixed T_evict will be picked within 5–40 s, so no model of user pauses is needed.
+63. **Prompt:** "30s is decent, going to quick can make the responses feel delayed because we do have wait time for stopping and starting, and stopping to late wastes compute and memory"
+    - **Led to:** **T_evict = 30 s** in D28, balancing the restore wait (too short) against idle RAM and compute (too long).
+64. **Prompt:** "yes design the H2′ validation experiment"
+    - **Led to:** the E12 design.
+      - It snapshots at the **earliest** moment H1 + H2′ + H2-out allow, then restores and verifies correctness.
+      - 3 client types (editor-like, ignoring, silent) × 2 reconnect delays × 2 sessions × 5 cycles = 60 cycles.
+      - Predictions: always safe; T_safe ~6–8 s (editor-like), ~22–25 s (ignoring), ~6–7 s (silent).
+    - See "E12 design".
+65. **Prompt:** "yes build E12 so I can run it"
+    - **Led to:** `experiments/e12.py` and `experiments/run-e12.sh`, built on E8's VM plumbing and tested against a fake LSP server before the first real run. See "E12 design", "Output and effects".
+66. **Prompt:** "/home/ink/projects/lean-sandbox/experiments/results/e12-20261128-232618/report.md"
+    - **Context:** the full E12 run (60 cycles) had finished.
+    - **Led to:** the E12 results.
+      - **H2′ is validated:** 60 of 60 cycles passed at the earliest moment the rule allows.
+      - The editor-like client can be evicted ~5.75 s after an edit.
+      - **Q2 was half wrong:** the ignoring client's long tail follows only opening a file, not edits.
+      - **New constraint on D28:** H2′'s window must stay above Lean's 3 s inlay-hint delay, found in Lean's source while explaining the 2.3 s gap in the results.
+    - See "E12 results" and D28.
+67. **Prompts:** "what happens if the client becomes active again while the orchestrator is snapshoting, the wrong thing to do is to finish with the snap shot -> shut down the machine -> start the machine again", then "yes record it and the E12 results"
+    - **Context:** E12 had just validated *when* a snapshot is safe. This asked about a race: the client comes back during the eviction itself.
+    - **Led to:** **D29**.
+      - The commit point is shutting Firecracker down; before it, a client's return means resume, not restore.
+      - The orchestrator holds the client's bytes during the pause and snapshot.
+      - A snapshot taken before a resume must never be restored.
+    - Unverified: resume after `/snapshot/create`, no cancel mid-snapshot, vsock behaviour while paused.
+68. **Prompt:** "what happens to bytes sent into the VM while it's paused: the orchestrator shouldn't send bytes into the VM after it has paused it, instead it should start queueing up the bytes and send them in when it has turned it back on"
+    - **Context:** D29 listed "what Firecracker does with bytes sent into a paused VM" as unverified assumption A3.
+    - **Led to:** D29 rule 3 rewritten as a strict rule: never write into a paused VM; queue client bytes in the orchestrator and flush them, in order, once the VM runs again (resumed or restored). A3 is dropped because the design no longer depends on it. The queue's size limit is left open.
+69. **Prompt:** "if the clients fills the orchestrators buffer it should stop appending new bytes to the buffer, should it delete the entire buffer if this ever happens ? because we run the risk of a malformed message which my break the lean process"
+    - **Context:** the queue from entry 68 needed a size limit.
+    - **Led to:** never drop client bytes, neither part of a message (it desynchronises Lean's message framing) nor whole messages (a lost `didChange` silently desynchronises the document). At the limit, stop reading from the client and let TCP back-pressure slow it down. If the VM never comes back, disconnect after a timeout, so the editor restarts the server cleanly.
+70. **Prompts:** "so we might not even need to queue up orchestrator messages because we can just stop reading from the socket when the sockets VM is not on", then "yes record it"
+    - **Led to:** D29 rule 3 in its final form.
+      - No queue in the orchestrator: while the VM is not running, it does not read from the client, and only watches the socket for readability. That is how it detects the client's return for the cancel path.
+      - The eviction order becomes stop reading → finish the chunk already read → pause.
+      - The queue's size limit, and the question of what to do when it is full, disappear.
+71. **Prompt:** "yes check the Firecracker docs for A1 and A2"
+    - **Led to:** D29's assumptions checked against Firecracker v1.18.0.
+      - **A1 confirmed:** a VM can be resumed after `/snapshot/create`.
+      - **A2 confirmed:** there is no cancel; the API thread blocks on each request, so a resume waits for the snapshot to finish.
+      - **A4 refuted** (found while reading): creating a snapshot resets vsock in the running VM, so a resume after a snapshot needs a reconnect, like a restore.
+      - Firecracker's security guidance backs rule 4 (never restore a snapshot after resuming from it).
+      - Spotted `sync_snapshot_files` (default `true`) as a way to shorten the snapshot; not adopted, unmeasured.
+    - See D29.
+72. **Prompt:** "yes build the D29 test so I can run it"
+    - **Led to:** the E13 design and its scripts (`experiments/e13.py`, `experiments/run-e13.sh`). The client's edit arrives at three moments of an eviction (paused, during the snapshot, after shutdown), with a concurrent-resume probe for A2 and a check of the vsock connection for A4.
+    - See "E13 design".
+73. **Prompt:** "/home/ink/projects/lean-sandbox/experiments/results/e13-20261129-010542/report.md"
+    - **Context:** the full E13 run (24 cycles) had finished.
+    - **Led to:** the E13 results.
+      - **D29 is validated:** 24 of 24 cycles passed; A1 and A2 confirmed on a real VM; A4 refuted (the connection dies after a snapshot).
+      - **New D29 rule 5:** after a resume that followed a snapshot, always open a new connection. The old one fails on write (`EPIPE`) but never signals end-of-file.
+      - Real client waits: ~0.21 s (cancelled before the snapshot), ~0.72 s (during), ~0.50 s (after the eviction). Cancelling during a snapshot saves ~0.3 s.
+      - The restore path is dominated by preparing the jail (~0.18–0.29 s), not loading (~7 ms). (Corrected later the same day: launching is only ~10 ms per E11, so the time is in deleting and staging the jail.)
+    - See "E13 results" and D29.
+74. **Prompts:** "it sounds like the next step is to build the orchestrator", then "/doc-writer write up the orchestrator RFC @docs/rfcs/0001.md"
+    - **Context:** E12 and E13 had settled when to evict and how to come back. `orchestrator/src/main.rs` was still a hello world.
+    - **Led to:** [RFC 0001](rfcs/0001.md), the orchestrator design. It gathers A2, D13, D20–D29 and E8–E13 into session states, the eviction sequence, invariants, settings and four build milestones. Websocket framing, the async model, the Firecracker API client and the restore timeout are left as unresolved questions.
+    - While checking numbers for the RFC, E13 finding 3 was corrected: the restore path's time is in preparing the jail, not in launching Firecracker (~10 ms per E11).
+75. **Prompt:** "/doc-writer create rfcs/0002.md for the lean agent by copying the template then creating the rfc"
+    - **Led to:** [RFC 0002](rfcs/0002.md), the lean-agent design, marked `implemented`. It gathers D1–D19, A1, A2 and the step 1–3 and V1–V7 tests, and describes the agent's behaviour across snapshots as E11–E13 measured it.
+    - **New observations written down while checking the code:**
+      - accept errors are silently ignored, so a failing `accept` would make the main loop spin;
+      - `app.service` sets no `User=`, so the agent, Lean and any `#eval` code run as root inside the guest.
+      - Both are listed as unresolved questions in the RFC.
+76. **Prompts:** "If the client is back during Evicting: does the machine need to be paused to be snapshoted ?", then "you said "During the snapshot, let it finish, delete it, resume and reconnect." but what if we unpause and allow the client to send message concurrently to when we delete the snapshot", then "why can't we just delete the snapshot and unpause the VM at the same time using async", then "yes record it"
+    - **Context:** going over the orchestrator milestones (RFC 0001, M3).
+    - **Led to:**
+      - **Confirmed:** Firecracker requires `Paused` for `/snapshot/create`, so the VM is paused for the whole snapshot (~0.5–0.9 s) and the "after the pause, before the snapshot" window is about a millisecond in practice. A returning client almost always lands during the snapshot or after it.
+      - **D29 rule 4 refined:** the orchestrator forgets the snapshot synchronously (the session record drops it), then resumes and deletes the files concurrently. Deletion is no longer on the client's path.
+      - **New startup rule:** after an orchestrator restart, delete every jail and restore nothing. This is what makes forgetting enough; a rename step proposed in between was dropped as unnecessary.
+    - See D29 rule 4 and RFC 0001, "Evicting" and "Failure handling".
+77. **Prompts:** "yes lets decide the websocket framing so I can start on M1", then "what benefits does B provide ?", then "if we go with B does it make standard LSP clients easily able to connect to our webhook", then "yes record B as D30"
+    - **Context:** websocket framing was the first unresolved question blocking orchestrator milestone M1.
+    - **Led to:** **D30**: one LSP message per websocket text message, JSON body only, as lean4web and `vscode-ws-jsonrpc` do (checked in their source).
+      - Benefits: standard browser clients work unchanged; no stream parser in the browser; the orchestrator knows message boundaries (whole-message holds at eviction, clean closes, per-message size limits); readable frames for debugging.
+      - Costs: a small header parser, and buffering whole messages from Lean (lean4web saw ~40 MB completions), so a per-message size limit is needed (value not chosen).
+      - Scope: browser clients connect directly; desktop editors need a small stdio ↔ websocket bridge with either option.
+    - See D30 and RFC 0001.
+78. **Prompts:** "yes lets decide the async model", then "yes record tokio as D31"
+    - **Context:** the async model was the second unresolved question blocking M1, after websocket framing (D30).
+    - **Led to:** **D31**: tokio, one task per session with `select!` over the websocket, vsock and a 100 ms timer; `join!` for concurrent steps; `spawn_blocking` for file work.
+      - The deciding reason was not scale but that an eviction must stop reading the client and start again, which blocking threads cannot do cleanly (the D11 lesson).
+      - **D29 rule 3 changed** from "watch the socket without reading" to "read at most one message, then stop", because a websocket library can hold bytes the socket no longer shows.
+      - Open: whether `tokio-tungstenite`'s `next()` is cancel-safe.
+    - See D31 and RFC 0001.
+79. **Prompts:** "what is the most maintained firecracker rust API", then "what is progenitor", then "yeah lets do a hand written client with serde so we can have the ability to focus on the subset of the API we need to work with"
+    - **Context:** the Firecracker API client was the last unresolved question blocking M1.
+    - **Found:** there is no official Rust SDK (the official one is Go). The most maintained Rust crate is `fctools` (0.7.0-alpha.2, 2026-05-11, Firecracker ≥ 1.14, no `sync_snapshot_files`). Progenitor (Oxide) generates typed clients from OpenAPI 3.0, but Firecracker's file is Swagger 2.0 and needs a Node.js conversion plus patches.
+    - **Led to:** **D32**: a hand-written client with `serde` types for only `PUT /snapshot/load`, `PATCH /vm` and `PUT /snapshot/create`, over a minimal HTTP/1.1 exchange on `tokio::net::UnixStream`. M1 is now unblocked.
+    - See D32 and RFC 0001.
+80. **Prompt:** "/self-study yes write the M1 spec with tests"
+    - **Led to:** orchestrator-m1:0.1.0.md (now [orchestrator-m1:0.2.0.md](orchestrator-m1:0.2.0.md)), the M1 exercise: the exact behaviour of `orchestrator <port> <base-dir>` (jail ids `orch-<n>`, uids `20000 + n`, the chroot layout, the jailer command, `PUT /snapshot/load`, `CONNECT 5000`, D30 framing, close codes 1003 and 1011, cleanup, `SIGTERM`), with official resources per topic.
+      - `scripts/build-base-snapshot.py` builds the base snapshot that M1 restores from (test infrastructure, not part of the exercise).
+      - The test cases were written before any implementation and are kept hidden until M1 passes; the spec lists only what they cover and the source of each requirement. Only failing cases are reported.
+81. **Prompts:** "arent we using JWTs so a connection can be uniqly identified or are connections already uniquely identified", then "no JWTs for now"
+    - **Led to:** no tokens of any kind for now. A session needs no identifier beyond its websocket: one websocket is one session with no reconnects (arch 0.2.0), eviction keeps the websocket open, and the session's task owns its jail id `orch-<n>` and uid. M1 stays as specified.
+      - **Where a token would come back:** authentication (who may connect, checked at the HTTP upgrade; still open in RFC 0001), or resumable sessions after a dropped websocket, which would reverse the "no reconnects" decision.
+      - Until authentication exists, the orchestrator listens on 127.0.0.1 only.
+82. **Prompts:** "does @docs/rfcs/0001.md correctly match the new decisions we made", then "/doc-writer make these edits to RFC 0001"
+    - **Led to:** RFC 0001 brought in line with entry 81 and the M1 spec. "Starting a session" now states the `127.0.0.1` listen address, that the websocket identifies the session (no JWTs for now), the `orch-<n>` ids with uids `20000 + n`, and `--enable-pci` on every restore. "Relaying bytes" and "Failure handling" name close codes 1003 and 1011. "Ending a session" covers `SIGTERM` and `SIGINT`. The authentication question in "Unresolved questions" records the no-token decision. The summary cites D20 to D32.
+83. **Prompts:** "what the milestones again", then "so M1 consists of 1. building the base snapshot at build time and exposing it to the orchestrator 2. writing the logic for the orchestrator to restore the snapshot for each new websocket connection 3. writing the logic for the orchestrator to tear down a VM when its connection is dropped", then "why cant you build the base snapshot with bash script ?", then "we should break M1 into its 3 parts and I should also write the pyhton build script by hand"
+    - **Led to:** [orchestrator-m1:0.2.0.md](orchestrator-m1:0.2.0.md). M1 is split into M1a (the base snapshot build script, `scripts/build-base-snapshot.py`, now written by hand), M1b (startup, restore and relay) and M1c (teardown and shutdown), each with its own hidden tests (parts `a`, `b` and `c`).
+      - **Why the build script became an exercise:** it holds most of the Firecracker API work (configuring and booting a VM, the vsock handshake, the H1 idle check, pausing and snapshotting), which is exactly what the orchestrator's later milestones build on. The ready made script from entry 80 was moved out of the repo so the exercise starts from a blank file.
+      - **Python, not bash:** bash would work, but the vsock `CONNECT` handshake needs `socat` or `nc -U` (curl can't be a vsock client, exercise 1) and the per thread `/proc` parsing is fragile in `awk`. Python matches the experiments.
+      - **Spec additions found while writing the tests:** the build must survive a leftover `base-build` jail from a crash, and the orchestrator must make its copy of `rootfs.ext4` writable, because the base file is `0444` and a copy keeps that mode.
+      - The first set of hidden tests was lost when the machine rebooted (they lived in a session scratch directory). They were rewritten for the three parts and now live outside the repo in a directory that survives reboots.
+84. **Prompts:** "would be a good idea to port @scripts/setup-dev-vm.sh to python ?", then "Ideally we should have a single production build script that installs and setups everything including the base snapshot", then "maybe the production build script should just be a wraper script that calls a production variation of setup-dev-vm.sh then calls build-base-snapshot.py", then "yes record it"
+    - **Led to:** **D33**: one production entry point, a wrapper that runs one setup script with a `--dev`/`--prod` mode and then the M1a snapshot script as the last stage, skipped when an input manifest shows nothing changed. The setup script stays in bash. Four production gaps are listed (no SSH key, our own kernel and rootfs, building `app.ext4`, automatic snapshot rebuilds). Planned after M1, so M1a is unchanged.
+85. **Prompts:** "ok lets start M1a", then "if ther file suceeds we should have the snapshot dir at  /srv/jailer/shared/base/", then "where are snapshots usually kept ?", then "yes move it to /srv/jailer/shared/base we don't need to denote the lean version because thats already specified in the build script"
+    - **Led to:** the base snapshot moves from `/srv/jailer/base/lean-4.36.0/` to **`/srv/jailer/shared/base/`**, with no Lean version in the path. The M1 spec, D33 and the hidden tests were updated before any implementation.
+      - **Why under `/srv/jailer`:** Firecracker doesn't prescribe a location. The usual Linux places (`/var/lib/<program>` for state, `/var/cache` for data that can be regenerated) don't apply, because M1b hard links `snap.state` and `snap.mem` into every chroot, and a hard link only works within one filesystem. The snapshot must sit on the same filesystem as `/srv/jailer/firecracker/`.
+      - **Why `shared/`:** it already holds the other read-only files every VM links to (`lean-4.36.0.ext4`, `app.ext4`), so the same filesystem rule covers one directory.
+      - **Why no version in the path (the user's call):** the build script already pins the Lean version it snapshots. I had suggested keeping it; the user preferred the shorter path.
+86. **Prompts:** "just to clarify, the build-base-snapshot.py script will ONLY be ran during prod setup and should not be dependent on the lean release we have pinned", then "I ment that the NAME of the version we have pinned in the setup should not effect the python script", then "what is assumed to exist in the environment the python script is ran in ?", then "yes use the stable name lean.ext4"
+    - **Led to:** `setup-dev-vm.sh` now also hard links the pinned image as **`/srv/jailer/shared/lean.ext4`** (`ln -f`, every run of the `lean` stage). The M1a and M1b specs and the hidden tests use only that name, so a Lean version bump touches the setup script alone.
+      - **Still consistent with D22:** the versioned file `lean-<ver>.ext4` stays immutable and is never replaced; `lean.ext4` is a second name for the current pin. Repointing it with `ln -f` doesn't affect running VMs, which keep the inode they linked.
+      - **Clarified:** the snapshot script runs at setup time only, but in dev as well as prod (M1b and M1c need a base snapshot on the dev machine).
+      - **Open:** a snapshot only works with the exact Lean image it captured (Lean runs from the image through DAX). D22 already says each snapshot records its image's name and SHA-256. Now that neither the snapshot path nor the script names the version, that record is the only link; it is not in the M1a spec yet.
+87. **Prompts:** "we are going to use Ansible in production, does this change anything ?", then "what do you mean by \"publish them with checksums\"", then "I want to switch from ubuntu do a debian kernel, is this a good idea ?", then "lets make this decision after the orchestrator is built"
+    - **Led to:** two things noted, nothing decided yet.
+      - **Ansible in production.** It would replace D33's wrapper and `--prod` mode with a playbook. A handler reruns `build-base-snapshot.py` when an input changes, replacing the manifest. Guest images would be built once, published with SHA-256 checksums and installed with `get_url`. Base snapshots stay per host, because Firecracker snapshots only restore on the same CPU model and a compatible host kernel. M1a is unaffected. Not yet recorded as a revision of D33.
+      - **Debian instead of Ubuntu, deferred until the orchestrator is built.** The guest kernel is Firecracker's CI kernel, not Ubuntu's, and a Debian distro kernel (modules plus initramfs, untested by Firecracker) was advised against. The suggested route was to build our own kernel from Firecracker's guest config, and a minimal Debian rootfs with `mmdebstrap`. Switching the rootfs means rebuilding the base snapshot and rerunning at least E8 (memory) and E12 (idle rule).
+88. **Prompts:** "wwe are trying to make the production build as simple as possible, can we just build and post the base snapshot tar on github releases", then "but we also load the lean core lib into ram ?", then "so the before the snapshot build script can run we have to load the lean core lib into the hosts ram", then "so we only need to publish vmlinux, lean.ext4, app.ext4 on github releases and Ansible can fetch them and run the build script ?", then "is it unsafe to have vmlinux in shared ?", then "yes move vmlinux and rootfs.ext4 into shared"
+    - **Led to:** `setup-dev-vm.sh` gets a `shared` stage that installs the kernel as **`/srv/jailer/shared/vmlinux`** and the guest rootfs as **`/srv/jailer/shared/rootfs.ext4`** (root, `0444`, replaced only when the content differs). The M1a spec and the hidden tests read them from there, so the build script has no path into the repo and runs the same way on a production host without a checkout. `.dev/` keeps its copies for `boot-dev-vm.sh` and the experiments.
+      - **Safety:** the kernel is public and, like every shared file, root owned `0444`, so no jailed uid can change it, even through a hard link. Restores never read it (the kernel is in `snap.mem`). `rootfs.ext4` must always be **copied** into a jail and never linked, because the VM writes to it.
+      - **Clarified along the way:** with pmem and DAX, Lean's library is never in guest RAM or in `snap.mem`; the host page cache fills on demand, so nothing has to be preloaded before the build (warming only speeds up cold restores, E11). A published snapshot would only restore on the CPU model and host kernel it was built on, so the suggested production path is to publish the images with checksums (kernel, rootfs, `lean-<ver>.ext4`, `app.ext4`; Firecracker comes from its own release) and build the snapshot on each host. **Whether to publish a snapshot is still undecided.**
+89. **Prompt:** "the tests still look for base-build not base"
+    - **Led to:** the build jail id is **`base`** (the user's choice in `scripts/build-base-snapshot.py`), so the chroot is `/srv/jailer/firecracker/base/`. The M1a spec (steps 2, 3, 4 and 11) and the hidden part `a` tests were changed from `base-build` to match. The uid stays `19999`.
 
 ## Exercise 1 facts that these decisions rely on
 
 - Firecracker's host-initiated vsock connections need `CONNECT <port>\n` as the first line. An invalid first line gets the connection reset, and Firecracker logs `InvalidPortRequest`. Plain curl therefore cannot be a vsock client (**verified**).
 - `uds_path` is resolved inside the jailer chroot, and must not collide with the API socket (**verified**).
-- vsock connections are reset when a snapshot is restored (Firecracker `docs/snapshotting/snapshot-support.md`). This still needs checking against v1.18.0.
+- vsock connections are reset when a snapshot is restored (Firecracker `docs/snapshotting/snapshot-support.md`). **Checked against v1.18.0 (2026-11-29):** the reset is triggered during `/snapshot/create`, so it also hits a VM that is resumed after a snapshot, not only a restored one (see D29, A4).

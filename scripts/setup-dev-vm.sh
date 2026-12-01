@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Set up everything needed to boot the *development* Firecracker microVM.
 #
-#   scripts/setup-dev-vm.sh    # runs every stage: check, fetch, install, lean, build
+#   scripts/setup-dev-vm.sh    # runs every stage: check, fetch, install, lean, build, shared
 #
 # Every stage is safe to re-run: verified downloads are skipped, installed
 # binaries are only replaced if their hash differs, and the SSH key is never
@@ -14,6 +14,11 @@
 #   /usr/local/bin/{firecracker,jailer}  installed root-owned (install stage).
 #                                        Undo: sudo rm /usr/local/bin/{firecracker,jailer}
 #   /srv/jailer/shared/lean-<ver>.ext4   read-only Lean toolchain image, root-owned
+#   /srv/jailer/shared/lean.ext4         hard link to the pinned lean-<ver>.ext4
+#   /srv/jailer/shared/vmlinux           guest kernel, root 0444 (shared stage)
+#   /srv/jailer/shared/rootfs.ext4       guest rootfs, root 0444 (shared stage). Only
+#                                        ever copied into a jail, never linked: the
+#                                        VM writes to its root filesystem.
 #                                        0444 (lean stage). Shared by every VM:
 #                                        hard-link it into each jailer chroot (same
 #                                        filesystem as /srv/jailer/firecracker).
@@ -68,6 +73,9 @@ ROOTFS="$OUT_DIR/ubuntu-$UBUNTU_VERSION.ext4"
 SSH_KEY="$OUT_DIR/id_ed25519"
 LEAN_TARBALL="$CACHE_DIR/$LEAN_TARBALL_NAME"
 LEAN_IMAGE="$LEAN_IMAGE_DIR/lean-$LEAN_VERSION.ext4"
+# Stable name for the pinned image: the base snapshot script and the orchestrator
+# only use this, so a version bump touches this script alone (trail entry 86).
+LEAN_STABLE="$LEAN_IMAGE_DIR/lean.ext4"
 
 log()  { printf '%s\n' "$*"; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -181,10 +189,18 @@ stage_install() {
 # --- Stage 4: lean -----------------------------------------------------------
 # Build a read-only ext4 image (label "lean") whose root holds the toolchain's
 # bin/ and lib/ side by side; the guest mounts it at /opt/lean.
+# Point lean.ext4 at the pinned image with a hard link (same inode, same 0444
+# root). ln -f replaces an older link; running VMs keep the inode they linked.
+link_lean_stable() {
+    sudo ln -f "$LEAN_IMAGE" "$LEAN_STABLE"
+    log "Stable name: $LEAN_STABLE -> lean-$LEAN_VERSION.ext4"
+}
+
 stage_lean() {
     sha_ok "$LEAN_TARBALL" "$LEAN_SHA256" || die "$LEAN_TARBALL missing or wrong checksum (the fetch stage should have downloaded it)"
     if [[ -f "$LEAN_IMAGE" ]]; then
         log "Lean image $LEAN_IMAGE already exists"
+        link_lean_stable
         return
     fi
 
@@ -211,6 +227,7 @@ stage_lean() {
     sudo install -o root -g root -m 0444 "$BUILD_WORK/lean.ext4" "$LEAN_IMAGE"
     cleanup
     log "Lean image installed: $LEAN_IMAGE (${size_mib} MiB)"
+    link_lean_stable
 }
 
 # --- Stage 5: build ----------------------------------------------------------
@@ -338,6 +355,26 @@ EOF
     log "Rootfs built"
 }
 
+# --- Stage 6: shared ---------------------------------------------------------
+# Install the kernel and rootfs where the base snapshot script (and production
+# hosts, which have no repo checkout) find them (trail entry 88). Replaced only
+# when the content differs.
+install_shared() {
+    local src="$1" dest="$2"
+    if sudo cmp -s "$src" "$dest" 2>/dev/null; then
+        log "$dest is up to date"
+        return
+    fi
+    log "Installing $dest"
+    sudo install -o root -g root -m 0444 "$src" "$dest"
+}
+
+stage_shared() {
+    sudo install -d -o root -g root -m 0755 "$LEAN_IMAGE_DIR"
+    install_shared "$KERNEL" "$LEAN_IMAGE_DIR/vmlinux"
+    install_shared "$ROOTFS" "$LEAN_IMAGE_DIR/rootfs.ext4"
+}
+
 # --- Main --------------------------------------------------------------------
 main() {
     (( $# == 0 )) || die "takes no arguments (it always runs every stage)"
@@ -346,10 +383,12 @@ main() {
     stage_install
     stage_lean
     stage_build
+    stage_shared
     echo
     log "Done. Kernel:  $KERNEL"
     log "      Rootfs:  $ROOTFS"
-    log "      Lean:    $LEAN_IMAGE"
+    log "      Lean:    $LEAN_IMAGE (stable name $LEAN_STABLE)"
+    log "      Shared:  $LEAN_IMAGE_DIR/vmlinux, $LEAN_IMAGE_DIR/rootfs.ext4"
     log "      SSH key: $SSH_KEY"
     log "      Binaries: $INSTALL_DIR/firecracker, $INSTALL_DIR/jailer"
 }

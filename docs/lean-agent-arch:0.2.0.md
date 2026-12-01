@@ -104,6 +104,6 @@ The 2026-11-21 design initialised Lean inside the VM before the snapshot and had
 - Does `lean --server` sit fully idle before `initialize`, with no background setup a snapshot could catch halfway? Test: start it, wait, then send `init.lsp` by hand.
 - How does the agent know Lean has finished starting, now that it no longer waits for an `initialize` response?
 - How the agent signals ready to the build script.
-- Websocket framing: raw `Content-Length` bytes, or one LSP message per websocket frame.
+- Websocket framing: raw `Content-Length` bytes, or one LSP message per websocket frame. (Decided 2026-11-29: one message per websocket text message, see D30 in the decisions doc.)
 - The exact idle threshold and how traffic is measured.
 - `shutdown`/`exit` handling when the VM is destroyed.
