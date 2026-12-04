@@ -64,15 +64,13 @@ VCPU_THREAD_PREFIX = "fc_vcpu"
 OUT_DIR = SHARED / "base"
 OUT_DIR_NEW = SHARED / "base.new"  # the new snapshot is assembled here
 OUT_DIR_OLD = SHARED / "base.old"  # the previous snapshot, moved aside during the swap
-OUT_FILES = ("snap.state", "snap.mem", "rootfs.ext4")
+OUT_FILES = ("snap.state", "snap.mem", "rootfs.ext4", "lean.ext4", "app.ext4")
 OUT_UID = 0
 OUT_GID = 0
 OUT_MODE = 0o444
 
 TERMINATE_WAIT_S = 5
 
-SOCKETS.mkdir(parents=True, exist_ok=True)
-os.chown(SOCKETS, JAIL_UID, JAIL_GID)
 shutil.rmtree(JAIL, ignore_errors=True)
 SOCKETS.mkdir(parents=True)
 (CHROOT / GUEST_KERNEL[1:]).hardlink_to(KERNEL)

@@ -73,15 +73,17 @@ No arguments. It boots one VM, waits until Lean is up and the VM is idle, snapsh
 7. **Wait until the VM is idle:** the summed `utime` and `stime` of Firecracker's `fc_vcpu` threads grow by at most 50 ticks over a 5 s window (H1, D28). Give up after 120 s.
 8. **Snapshot:** pause the VM, then take a **Full** snapshot to `/snap.state` and `/snap.mem` inside the chroot.
 9. **Stop Firecracker.**
-10. **Publish** to `/srv/jailer/shared/base/` (next to the other read-only files every VM hard links, so on the same filesystem as the jails), replacing what was there, exactly three files, owned by root, mode `0444`:
+10. **Publish** to `/srv/jailer/shared/base/` (next to the other read-only files every VM hard links, so on the same filesystem as the jails), replacing what was there, exactly five files, owned by root, mode `0444`:
 
     | File | What it is |
     |---|---|
     | `snap.state` | the microVM state |
     | `snap.mem` | the guest memory (1024 MiB) |
     | `rootfs.ext4` | the build VM's root filesystem, as it was at snapshot time |
+    | `lean.ext4` | a hard link to the Lean image the snapshot captured |
+    | `app.ext4` | a hard link to the `lean-agent` image the snapshot captured |
 
-    The root filesystem is part of the snapshot: the restored guest's memory expects the disk exactly as it was when the VM was paused, so it is never the clean `/srv/jailer/shared/rootfs.ext4`.
+    The root filesystem is part of the snapshot: the restored guest's memory expects the disk exactly as it was when the VM was paused, so it is never the clean `/srv/jailer/shared/rootfs.ext4`. The two images are hard links for the same reason: the snapshot only works with the images it captured, so `base/` holds everything a restore needs, and repointing `shared/lean.ext4` for a Lean bump can't pair an old snapshot with a new image (D35).
 11. **Delete the build jail** `/srv/jailer/firecracker/base/` and exit with code 0.
 
 If any step fails, exit with a nonzero code and leave no build VM running. An earlier base snapshot is replaced only once the new one is complete.
@@ -98,7 +100,7 @@ The snapshot remembers its resources by their paths inside the chroot, so a rest
 sudo orchestrator <port> <base-dir>
 ```
 
-For example `sudo target/debug/orchestrator 8080 /srv/jailer/shared/base`. Arguments are assumed valid (as D2 did for the agent).
+For example `sudo target/debug/orchestrator 8080 /srv/jailer/shared/base`. `<base-dir>` holds everything a restore needs (D35). Arguments are assumed valid (as D2 did for the agent).
 
 ### Startup
 
@@ -111,7 +113,7 @@ Any request path is accepted (the tests use `/`).
 
 1. **Pick a jail id and uid** that no live session uses: jail id `orch-<n>`, uid and gid `20000 + n`, where `n` counts up from 1, so the first session of a fresh orchestrator is `orch-1`. (Experiments use `vm<n>` and uid `10000 + n`, and the build uses `19999`, so the ranges don't collide.)
 2. **Prepare the chroot** `/srv/jailer/firecracker/orch-<n>/root/`:
-   - hard links: `snap.state` and `snap.mem` from `<base-dir>`; `lean.ext4` from `/srv/jailer/shared/lean.ext4`; `app.ext4` from `/srv/jailer/shared/app.ext4`;
+   - hard links: `snap.state`, `snap.mem`, `lean.ext4` and `app.ext4`, all from `<base-dir>`;
    - a copy of `<base-dir>/rootfs.ext4` as `rootfs.ext4` (`cp --reflink=auto`, because the VM writes to it). The base file is mode `0444`, and a copy keeps that mode, so make the copy writable for its owner;
    - an empty directory `run/`;
    - `rootfs.ext4` and `run/` owned by the session's uid and gid.
@@ -168,7 +170,7 @@ The cases themselves stay hidden until M1 passes. This is what they cover, and w
 |---|---|---|
 | a | refuses to run without root, and changes nothing | this spec |
 | a | succeeds with a leftover build jail, and a second build replaces the first | this spec |
-| a | exactly the three published files, root owned, `0444`, with the right sizes; no build jail or build VM left | this spec |
+| a | exactly the five published files (the two images as hard links to the shared ones), root owned, `0444`, with the right sizes; no build jail or build VM left | this spec |
 | a | the published snapshot restores into a fresh jail with the orchestrator's layout, with 2 vCPUs, an agent that answers at once, an idle VM (H1), and a working Lean | Firecracker "Loading snapshots"; D28; E11 |
 | b | the ready line, listening on `127.0.0.1` only, and a valid opening handshake (`101`) | this spec; RFC 6455 §4 |
 | b | the first session's jail: id, hard links, the root filesystem copy, owners, and the uid Firecracker runs as | this spec; Firecracker `jailer.md` |
