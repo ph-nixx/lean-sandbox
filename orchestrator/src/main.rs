@@ -1,8 +1,12 @@
+mod id_allocator;
+mod session;
+
+use id_allocator::IdAllocator;
 use std::{env::args, io, path::Path, sync::Arc};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{WebSocketStream, accept_async};
 
-async fn handle_ws<S>(ws: WebSocketStream<S>, base_dir: Arc<Path>) {}
+async fn handle_session<S>(ws: WebSocketStream<S>, base_dir: Arc<Path>, id: Arc<dyn IdAllocator>) {}
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
@@ -20,6 +24,7 @@ async fn main() -> io::Result<()> {
     let base_dir: Arc<Path> = Arc::from(base_dir);
 
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    println!("listening on 127.0.0.1:{}", port);
     loop {
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
@@ -31,7 +36,7 @@ async fn main() -> io::Result<()> {
         let base_dir = base_dir.clone();
         tokio::spawn(async move {
             match accept_async(stream).await {
-                Ok(ws) => handle_ws(ws, base_dir).await,
+                Ok(ws) => {} // handle_session(ws, base_dir).await,
                 Err(_) => {
                     // decide how to handle error during websocket protocol upgrade
                 }
