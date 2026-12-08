@@ -111,13 +111,13 @@ Any request path is accepted (the tests use `/`).
 
 ### For every websocket connection (one session)
 
-1. **Pick a jail id and uid** that no live session uses: jail id `orch-<n>`, uid and gid `20000 + n`, where `n` counts up from 1, so the first session of a fresh orchestrator is `orch-1`. (Experiments use `vm<n>` and uid `10000 + n`, and the build uses `19999`, so the ranges don't collide.)
-2. **Prepare the chroot** `/srv/jailer/firecracker/orch-<n>/root/`:
+1. **Pick a jail id and uid** that no live session uses: jail id `<n>` (the number itself), uid and gid `20000 + n`, where `n` starts at 1, so the first session of a fresh orchestrator is jail `1`. (Experiments use `vm<n>` and uid `10000 + n`, and the build uses `base` and `19999`, so neither the ids nor the uids collide.)
+2. **Prepare the chroot** `/srv/jailer/firecracker/<n>/root/`:
    - hard links: `snap.state`, `snap.mem`, `lean.ext4` and `app.ext4`, all from `<base-dir>`;
    - a copy of `<base-dir>/rootfs.ext4` as `rootfs.ext4` (`cp --reflink=auto`, because the VM writes to it). The base file is mode `0444`, and a copy keeps that mode, so make the copy writable for its owner;
-   - an empty directory `run/`;
-   - `rootfs.ext4` and `run/` owned by the session's uid and gid.
-3. **Start the jailer:** `/usr/local/bin/jailer --id orch-<n> --exec-file /usr/local/bin/firecracker --uid <uid> --gid <uid> --cgroup-version 2 -- --enable-pci`, then wait until `run/firecracker.socket` exists in the chroot.
+   - `rootfs.ext4` owned by the session's uid and gid.
+   - Not `run/`: the jailer creates `/run` inside the chroot itself, mode `0700`, owned by the jail's uid and gid (Firecracker v1.18.0 `src/jailer/src/env.rs`, `FOLDER_HIERARCHY`), because Firecracker's default API socket is `/run/firecracker.socket`.
+3. **Start the jailer:** `/usr/local/bin/jailer --id <n> --exec-file /usr/local/bin/firecracker --uid <uid> --gid <uid> --cgroup-version 2 -- --enable-pci`, then wait until `run/firecracker.socket` exists in the chroot.
 4. **Restore:** `PUT /snapshot/load` with `snapshot_path` `/snap.state`, `mem_backend` `{"backend_type": "File", "backend_path": "/snap.mem"}` and `resume_vm` `true`. Success is status `204`; anything else is an error carrying Firecracker's `fault_message` (D32).
 5. **Connect to the agent:** connect to the chroot's `run/app.socket`, send `CONNECT 5000\n`, and expect a line starting with `OK `. Retry briefly if the socket isn't ready.
 6. **Relay** until the session ends (M1c).
@@ -148,7 +148,7 @@ The part `b` tests stop the orchestrator with `SIGKILL` and clean up its jails t
 
 | Event | What the orchestrator does |
 |---|---|
-| the client sends a close frame, or the TCP connection drops | stop that session's Firecracker and delete `/srv/jailer/firecracker/orch-<n>/` entirely, within 5 s |
+| the client sends a close frame, or the TCP connection drops | stop that session's Firecracker and delete `/srv/jailer/firecracker/<n>/` entirely, within 5 s |
 | the client sends a **binary** message | send a close frame with code **1003** (RFC 6455 §7.4.1, "cannot accept" this type of data), then clean up as above |
 | restoring or connecting to the agent fails, Lean sends a header without `Content-Length`, or the vsock connection ends (for example because Firecracker died) | send a close frame with code **1011** (unexpected condition), then clean up as above |
 
@@ -182,7 +182,7 @@ The cases themselves stay hidden until M1 passes. This is what they cover, and w
 | c | a later session is a fresh VM, and the orchestrator keeps serving after all of the above | RFC 0001 (one websocket, one session); arch 0.2.0 |
 | c | `SIGTERM` with a live session: exit code 0 within 10 s, nothing left behind | this spec; Tokio "Graceful shutdown" |
 
-"Nothing left behind" means no directory `/srv/jailer/firecracker/orch-*` and no running `firecracker` process with an `orch-*` id.
+"Nothing left behind" means no directory in `/srv/jailer/firecracker/` whose name is a number, and no running `firecracker` process whose `--id` is a number.
 
 ## How to run the tests
 

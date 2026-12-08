@@ -4,5 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "process", "time", "fs"] }
 tokio-tungstenite = "0.30.0"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"

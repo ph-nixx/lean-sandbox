@@ -6,7 +6,13 @@ use std::{env::args, io, path::Path, sync::Arc};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{WebSocketStream, accept_async};
 
-async fn handle_session<S>(ws: WebSocketStream<S>, base_dir: Arc<Path>, id: Arc<dyn IdAllocator>) {}
+async fn handle_session<S>(
+    ws: WebSocketStream<S>,
+    jailer_dir: Arc<Path>,
+    base_dir: Arc<Path>,
+    id: Arc<dyn IdAllocator>,
+) {
+}
 
 #[tokio::main]
 async fn main() -> io::Result<()> {

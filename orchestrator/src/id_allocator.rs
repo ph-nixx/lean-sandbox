@@ -1,5 +1,8 @@
 use core::fmt;
-use std::sync::{Arc, Mutex};
+use std::{
+    error::Error,
+    sync::{Arc, Mutex},
+};
 
 use crate::id_allocator::AllocError::OutOfIds;
 
@@ -20,6 +23,8 @@ impl fmt::Display for AllocError {
         }
     }
 }
+
+impl std::error::Error for AllocError {}
 
 pub struct LockingFreeStack {
     state: Mutex<State>,
