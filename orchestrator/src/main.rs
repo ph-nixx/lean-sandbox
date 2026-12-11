@@ -13,13 +13,32 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    signal::unix::{SignalKind, signal},
+    time::{Instant, sleep, timeout},
 };
 use tokio_tungstenite::{
     WebSocketStream, accept_async,
-    tungstenite::{Error as WsError, Message},
+    tungstenite::{
+        Error as WsError, Message,
+        protocol::{CloseFrame, frame::coding::CloseCode},
+    },
 };
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::session::{BoxError, Session};
+
+/// How long shutdown waits for every session's cleanup before giving up.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The guest vsock port `lean-agent` listens on.
+const AGENT_PORT: u32 = 5000;
+
+/// Idle needs this long with no LSP bytes in either direction.
+const SILENCE: Duration = Duration::from_secs(30);
+/// The vCPU check window; the first sample is taken at `SILENCE - SAMPLE_EVERY`.
+const SAMPLE_EVERY: Duration = Duration::from_secs(5);
+/// 10 % of one core over `SAMPLE_EVERY`, in clock ticks (USER_HZ is 100): 0.1 × 5 s × 100.
+const IDLE_MAX_TICKS: u64 = 50;
 
 /// Restores a Firecracker VM for each websocket client and relays LSP messages to Lean inside it.
 #[derive(Parser)]
@@ -68,25 +87,39 @@ async fn main() -> io::Result<()> {
     let allocator: Arc<dyn IdAllocator> =
         Arc::new(LockingFreeStack::new(cli.max_n, cli.free_stack_capacity));
 
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    // Cancelling `shutdown` tells every session to end; `sessions` waits for their cleanup.
+    let shutdown = CancellationToken::new();
+    let sessions = TaskTracker::new();
+
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     println!("listening on 127.0.0.1:{}", port);
     loop {
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
-            Err(_) => {
-                // decide how to handle error on connection
-                continue;
-            }
+        let stream = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(_) => {
+                    // decide how to handle error on connection
+                    continue;
+                }
+            },
+            _ = sigterm.recv() => break,
+            _ = sigint.recv() => break,
         };
         let allocator = allocator.clone();
         let jailer_bin = jailer_bin.clone();
         let fc_bin = fc_bin.clone();
         let jailer_dir = jailer_dir.clone();
         let base_dir = base_dir.clone();
-        tokio::spawn(async move {
+        let shutdown = shutdown.clone();
+        sessions.spawn(async move {
             match accept_async(stream).await {
                 Ok(ws) => {
-                    handle_session(ws, allocator, jailer_bin, fc_bin, jailer_dir, base_dir).await;
+                    handle_session(
+                        ws, allocator, jailer_bin, fc_bin, jailer_dir, base_dir, shutdown,
+                    )
+                    .await;
                 }
                 Err(_) => {
                     // decide how to handle error during websocket protocol upgrade
@@ -94,6 +127,17 @@ async fn main() -> io::Result<()> {
             }
         });
     }
+
+    // Stop accepting, end every session, and wait for each one's cleanup.
+    drop(listener);
+    shutdown.cancel();
+    sessions.close();
+    if timeout(SHUTDOWN_TIMEOUT, sessions.wait()).await.is_err() {
+        return Err(io::Error::other(format!(
+            "sessions still cleaning up after {SHUTDOWN_TIMEOUT:?}"
+        )));
+    }
+    Ok(())
 }
 
 async fn handle_session(
@@ -103,23 +147,20 @@ async fn handle_session(
     fc_bin: Arc<Path>,
     jailer_dir: Arc<Path>,
     base_dir: Arc<Path>,
+    shutdown: CancellationToken,
 ) {
     let session = match Session::new(allocator, jailer_bin, fc_bin, jailer_dir, base_dir).await {
         Ok(session) => session,
         // decide what to do with the errs
         Err(err) => {
-            eprint!("{err:?}");
-            if let Err(close_err) = ws.close(None).await {
-                eprint!("{close_err:?}");
-            };
+            eprintln!("{err:?}");
+            close(&mut ws, CloseCode::Error).await;
             return;
         }
     };
-    if let Err(err) = run_session(&mut ws, &session).await {
+    if let Err((code, err)) = run_session(&mut ws, &session, &shutdown).await {
         eprintln!("{err:?}");
-        if let Err(close_err) = ws.close(None).await {
-            eprintln!("{close_err:?}");
-        };
+        close(&mut ws, code).await;
     }
 
     // The only cleanup point once the session exists: every exit from run_session ends here.
@@ -129,44 +170,95 @@ async fn handle_session(
     }
 }
 
-/// The guest vsock port `lean-agent` listens on.
-const AGENT_PORT: u32 = 5000;
+/// Sends a close frame with `code` and no reason text; internal details stay in the log.
+async fn close(ws: &mut WebSocketStream<TcpStream>, code: CloseCode) {
+    let frame = CloseFrame {
+        code,
+        reason: "".into(),
+    };
+    if let Err(err) = ws.close(Some(frame)).await {
+        eprintln!("{err:?}");
+    }
+}
+
+/// Tags an error with close code 1011 (unexpected condition), the code for every failure
+/// except a binary message.
+fn internal<E: Into<BoxError>>(err: E) -> (CloseCode, BoxError) {
+    (CloseCode::Error, err.into())
+}
 
 /// The session state reconciliation loop.
 /// The loop is always measuring if the user is idle so it can snapshot and stop the vm.
 async fn run_session(
     ws: &mut WebSocketStream<TcpStream>,
     session: &Session,
-) -> Result<(), BoxError> {
-    let mut conn = session.vsock(AGENT_PORT, Duration::from_secs(3)).await?;
+    shutdown: &CancellationToken,
+) -> Result<(), (CloseCode, BoxError)> {
+    let mut conn = session
+        .vsock(AGENT_PORT, Duration::from_secs(3))
+        .await
+        .map_err(internal)?;
     // Bytes from the agent that do not yet form a whole LSP message.
     let mut from_agent = Vec::new();
+    // Stage 1 waits for `SILENCE - SAMPLE_EVERY` after the last byte, stage 2 samples every `SAMPLE_EVERY`.
+    let idle = sleep(SILENCE - SAMPLE_EVERY);
+    tokio::pin!(idle);
+    let mut last_ticks: Option<u64> = None;
     loop {
-        // Both branches are cancel safe: `next` and `read_buf` lose nothing if the other branch wins.
-        tokio::select! {
+        // The branches are cancel safe: `next` and `read_buf` lose nothing if another branch wins.
+        // Each branch evaluates to whether LSP bytes passed.
+        let traffic = tokio::select! {
             msg = ws.next() => match msg {
                 None | Some(Err(WsError::ConnectionClosed)) => return Ok(()),
-                Some(Err(err)) => return Err(err.into()),
+                Some(Err(err)) => return Err(internal(err)),
                 Some(Ok(Message::Text(body))) => {
-                    conn.write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes()).await?;
-                    conn.write_all(body.as_bytes()).await?;
-                    conn.flush().await?;
+                    conn.write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes()).await.map_err(internal)?;
+                    conn.write_all(body.as_bytes()).await.map_err(internal)?;
+                    conn.flush().await.map_err(internal)?;
+                    true
                 }
                 Some(Ok(Message::Binary(_))) => {
-                    return Err("client sent a binary websocket message; only text is accepted".into());
+                    return Err((
+                        CloseCode::Unsupported,
+                        "client sent a binary websocket message; only text is accepted".into(),
+                    ));
                 }
 
-                Some(Ok(Message::Close(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                // Pings and pongs are keep-alives, not LSP traffic, so they do not count as activity.
+                Some(Ok(Message::Close(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => false,
             },
             n = conn.read_buf(&mut from_agent) => {
-                if n? == 0 {
-                    return Err("lean-agent closed the vsock connection".into());
+                if n.map_err(internal)? == 0 {
+                    return Err(internal("lean-agent closed the vsock connection"));
                 }
 
-                while let Some(body) = take_lsp_message(&mut from_agent)? {
-                    ws.send(Message::text(body)).await?;
+                while let Some(body) = take_lsp_message(&mut from_agent).map_err(internal)? {
+                    ws.send(Message::text(body)).await.map_err(internal)?;
                 }
+                true
             }
+            _ = shutdown.cancelled() => {
+                return Err((CloseCode::Away, "orchestrator shutting down".into()));
+            }
+            _ = &mut idle => {
+                let ticks = session.vcpu_ticks().map_err(internal)?;
+                if let Some(last) = last_ticks
+                    && ticks.saturating_sub(last) <= IDLE_MAX_TICKS
+                {
+                    // M3: pause, snapshot and stop the VM here. Until then, log and start over.
+                    eprintln!("session idle");
+                    last_ticks = None;
+                    idle.as_mut().reset(Instant::now() + SILENCE - SAMPLE_EVERY);
+                } else {
+                    last_ticks = Some(ticks);
+                    idle.as_mut().reset(Instant::now() + SAMPLE_EVERY);
+                }
+                false
+            }
+        };
+        if traffic {
+            last_ticks = None;
+            idle.as_mut().reset(Instant::now() + SILENCE - SAMPLE_EVERY);
         }
     }
 }

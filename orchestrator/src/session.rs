@@ -10,7 +10,7 @@ use hyper_util::rt::TokioIo;
 use std::{
     alloc,
     error::Error,
-    io::ErrorKind,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -54,11 +54,17 @@ impl Session {
     /// Opens a stream to guest vsock `port` through Firecracker's host-side socket, retrying
     /// until the guest is listening or `timeout` passes. Keep using the returned `BufReader`:
     /// it may already hold bytes the guest sent right after the `OK` line.
-    pub async fn vsock(&self, port: u32, timeout: Duration) -> Result<BufReader<UnixStream>, BoxError> {
+    pub async fn vsock(
+        &self,
+        port: u32,
+        timeout: Duration,
+    ) -> Result<BufReader<UnixStream>, BoxError> {
         tokio::time::timeout(timeout, async {
             loop {
                 let mut stream = UnixStream::connect(&self.vsock).await?;
-                stream.write_all(format!("CONNECT {port}\n").as_bytes()).await?;
+                stream
+                    .write_all(format!("CONNECT {port}\n").as_bytes())
+                    .await?;
                 let mut reader = BufReader::new(stream);
                 let mut line = String::new();
                 if reader.read_line(&mut line).await? == 0 {
@@ -74,6 +80,35 @@ impl Session {
         })
         .await
         .map_err(|_| format!("guest vsock port {port} not reachable after {timeout:?}"))?
+    }
+
+    /// CPU time, in clock ticks, that this VM's vCPU threads (`fc_vcpu N`) have used so far.
+    /// Read from the host's /proc, so the guest cannot fake it.
+    pub fn vcpu_ticks(&self) -> io::Result<u64> {
+        let pid = self
+            .vm
+            .id()
+            .ok_or_else(|| io::Error::other("firecracker has exited"))?;
+        let mut total = 0;
+        for task in std::fs::read_dir(format!("/proc/{pid}/task"))? {
+            let stat = std::fs::read_to_string(task?.path().join("stat"))?;
+            // "tid (comm) state ...": comm can contain spaces and ')', so split at the last ')'.
+            let Some((head, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            if !head.contains("(fc_vcpu") {
+                continue;
+            }
+            // `rest` starts at field 3 (state); utime and stime are fields 14 and 15 (proc(5)).
+            let mut fields = rest.split_whitespace().skip(11);
+            for _ in 0..2 {
+                let field = fields
+                    .next()
+                    .ok_or_else(|| io::Error::other("short /proc stat line"))?;
+                total += field.parse::<u64>().map_err(io::Error::other)?;
+            }
+        }
+        Ok(total)
     }
 
     /// Sends one request to this VM's Firecracker API and returns the response; the caller checks the status.
