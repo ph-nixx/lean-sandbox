@@ -1,17 +1,31 @@
 mod id_allocator;
 mod session;
 
+use futures_util::StreamExt;
 use id_allocator::IdAllocator;
 use std::{env::args, io, path::Path, sync::Arc};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{WebSocketStream, accept_async};
 
-async fn handle_session<S>(
-    ws: WebSocketStream<S>,
+use crate::session::Session;
+
+async fn handle_session(
+    mut ws: WebSocketStream<TcpStream>,
+    allocator: Arc<dyn IdAllocator>,
+    jailer_bin: Arc<Path>,
+    fc_bin: Arc<Path>,
     jailer_dir: Arc<Path>,
     base_dir: Arc<Path>,
-    id: Arc<dyn IdAllocator>,
 ) {
+    let ses = match Session::new(allocator, jailer_bin, fc_bin, jailer_dir, base_dir).await {
+        Ok(ses) => ses,
+        Err(_) => {
+            // decide what to do with the errs
+            if let Err(_) = ws.close(None).await {};
+            return;
+        }
+    };
+    while let Some(Ok(msg)) = ws.next().await {}
 }
 
 #[tokio::main]

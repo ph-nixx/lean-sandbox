@@ -162,6 +162,8 @@ On `SIGTERM` (and `SIGINT`), stop every live session's Firecracker, delete their
 
 Idle detection and eviction (M2, M3); the message size limit and the restore timeout (still to be chosen); several sessions **at the same time** (M4: the tests open one session at a time); cleaning up jails left behind by an earlier crash of the orchestrator (M4); authentication.
 
+Per-VM cgroups are not in M1 either. The jailer creates none, because it gets `--cgroup-version 2` and no `--cgroup` (Firecracker `docs/jailer.md`, "Jailer Usage"). Adding `--cgroup` limits later, such as a memory cap per VM, makes the jailer create `/sys/fs/cgroup/<parent-cgroup>/<id>`, and cleanup must then remove that directory before the id is freed.
+
 ## What the tests check
 
 The cases themselves stay hidden until M1 passes. This is what they cover, and where each requirement comes from.

@@ -8,6 +8,7 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use std::{
+    alloc,
     error::Error,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -32,11 +33,17 @@ const UID_OFFSET: u32 = 20000;
 /// The resource provider for a particular session that only handles creation and cleanup.
 pub struct Session {
     api: SendRequest<Full<Bytes>>,
-    id: u32,
-    allocator: Arc<dyn IdAllocator>,
+    vsock: PathBuf,
+    id: (u32, Arc<dyn IdAllocator>),
     jail_dir: PathBuf,
     vm: Child,
-    vsock: PathBuf,
+}
+
+#[derive(Default)]
+struct Resources {
+    id: Option<(u32, Arc<dyn IdAllocator>)>,
+    jail_dir: Option<PathBuf>,
+    vm: Option<Child>,
 }
 
 impl Session {
@@ -47,13 +54,48 @@ impl Session {
         jailer_dir: Arc<Path>,
         base_dir: Arc<Path>,
     ) -> Result<Session, Box<dyn Error>> {
+        let mut resources = Resources::default();
+        match Session::create_session(
+            &mut resources,
+            allocator,
+            jailer_bin,
+            fc_bin,
+            jailer_dir,
+            base_dir,
+        )
+        .await
+        {
+            Ok((api, vsock)) => Ok(Session {
+                api: api,
+                vsock: vsock,
+                id: resources.id.unwrap(),
+                jail_dir: resources.jail_dir.unwrap(),
+                vm: resources.vm.unwrap(),
+            }),
+            Err(err) => match resources.cleanup().await {
+                Ok(()) => Err(err),
+                Err(cleanup_err) => Err(format!("{err} (cleanup error: {cleanup_err})").into()),
+            },
+        }
+    }
+
+    async fn create_session(
+        resources: &mut Resources,
+        allocator: Arc<dyn IdAllocator>,
+        jailer_bin: Arc<Path>,
+        fc_bin: Arc<Path>,
+        jailer_dir: Arc<Path>,
+        base_dir: Arc<Path>,
+    ) -> Result<(SendRequest<Full<Bytes>>, PathBuf), Box<dyn Error>> {
         let id = allocator.alloc()?;
         let uid = UID_OFFSET + id;
         let id_str = &id.to_string();
         let uid_str = &uid.to_string();
+        resources.id = Some((id, allocator));
 
         let jail_dir = jailer_dir.join(id_str);
         let chroot = &jail_dir.join("root");
+        resources.jail_dir = Some(jail_dir);
         tokio::fs::create_dir_all(chroot).await?;
         for s in SHARED {
             tokio::fs::hard_link(base_dir.join(s), chroot.join(s)).await?;
@@ -63,92 +105,213 @@ impl Session {
         tokio::fs::copy(base_dir.join(ROOTFS), guest_rootfs).await?;
         fs::set_permissions(guest_rootfs, Permissions::from_mode(ROOTFS_MODE))?;
         std::os::unix::fs::chown(guest_rootfs, Some(uid), Some(uid))?;
-
-        // I wanted to allow the caller to pass the
-        // Command but I think it's not worth it given (hard coded values are fine)
-        // we are only running a single vm configuration
-        // if we the caller needs to specify custom flags in the future
-        // we will need to refactor this
-        //
-        // it might be desirable to create the --api-sock before spawning the firecracker process,
-        // if we do this firecracker skips the api socket creation step which my allow use to connect
-        // faster
-        let mut vm = Command::new(jailer_bin.as_os_str())
-            .arg("--id")
-            .arg(id_str)
-            .arg("--uid")
-            .arg(uid_str)
-            .arg("--gid")
-            .arg(uid_str)
-            .arg("--exec-file")
-            .arg(fc_bin.as_os_str())
-            .arg("--cgroup-version")
-            .arg("2")
-            .arg("--")
-            .arg("--enable-pci") // creates every virtio device on a PCI bus, recommended for better performance
-            .spawn()?;
+        let vm = resources.vm.insert(
+            Command::new(jailer_bin.as_os_str())
+                .arg("--id")
+                .arg(id_str)
+                .arg("--uid")
+                .arg(uid_str)
+                .arg("--gid")
+                .arg(uid_str)
+                .arg("--exec-file")
+                .arg(fc_bin.as_os_str())
+                .arg("--cgroup-version")
+                .arg("2")
+                .arg("--")
+                .arg("--enable-pci") // creates every virtio device on a PCI bus, recommended for better performance
+                .spawn()?,
+        );
 
         let api_socket = &chroot.join(GUEST_API_PATH);
         let tick = Duration::from_millis(5);
         let timeout = Duration::from_secs(3);
-        let deadline = sleep(timeout);
-        tokio::pin!(deadline);
-        let api = loop {
-            tokio::select! {
-                _ = sleep(tick) => {
-                    let conn = match UnixStream::connect(api_socket).await {
-                        Ok(conn) => conn,
-                        Err(err) => match err.kind() {
-                            ErrorKind::NotFound | ErrorKind::ConnectionRefused => continue,
-                            _ => return Err(err.into()),
-                        }
-                    };
-
-                    let (mut api, conn) = http1::handshake(TokioIo::new(conn)).await?;
-                    tokio::spawn(conn);
-                    let req = Request::builder()
-                        .method(Method::PUT)
-                        .uri("/snapshot/load")
-                        .header(header::HOST, "localhost")
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Full::new(Bytes::from_static(SNAPSHOT_LOAD)))?;
-
-                    let res = api.send_request(req).await?;
-                    let status = res.status();
-                    if status != StatusCode::NO_CONTENT {
-                        let res_body = res.into_body().collect().await?.to_bytes();
-                        let res_body = String::from_utf8_lossy(&res_body);
-                        return Err(format!(
-                            "bad firecracker /snapshot/load request status code {status}: {res_body}"
-                        )
-                        .into());
-                    }
-                    break api;
-                }
-                ecode = vm.wait() => {
-                    let code = ecode?;
-                    return Err(format!("firecracker exited before its API could accept requests {code}").into());
-                }
-                _ = &mut deadline => {
-                    return Err(format!("firecracker API was not accepting requests after {timeout:?}").into());
-                }
-            }
-        };
+        let api = tokio::time::timeout(
+            timeout,
+            load_snapshot(api_socket, Bytes::from_static(SNAPSHOT_LOAD), vm, tick),
+        )
+        .await
+        .map_err(|_| format!("firecracker API was not accepting requests after {timeout:?}"))??;
 
         let vsock = chroot.join(GUEST_UDS_PATH);
-
-        Ok(Session {
-            id,
-            allocator,
-            jail_dir,
-            api,
-            vsock,
-            vm,
-        })
+        Ok((api, vsock))
     }
 
     pub async fn cleanup(self) -> Result<(), Box<dyn Error>> {
-        self.allocator.free(self.id);
+        Resources {
+            id: Some(self.id),
+            vm: Some(self.vm),
+            jail_dir: Some(self.jail_dir),
+        }
+        .cleanup()
+        .await
+    }
+}
+
+async fn load_snapshot(
+    api_socket: &Path,
+    body: Bytes,
+    vm: &mut Child,
+    tick: Duration,
+) -> Result<SendRequest<Full<Bytes>>, Box<dyn Error>> {
+    loop {
+        tokio::select! {
+            _ = sleep(tick) => {
+                let conn = match UnixStream::connect(api_socket).await {
+                    Ok(conn) => conn,
+                    Err(err) => match err.kind() {
+                        ErrorKind::NotFound | ErrorKind::ConnectionRefused => continue,
+                        _ => return Err(Box::<dyn Error>::from(err)),
+                    }
+                };
+
+                let (mut api, conn) = http1::handshake(TokioIo::new(conn)).await?;
+                tokio::spawn(conn);
+                let req = Request::builder()
+                    .method(Method::PUT)
+                    .uri("/snapshot/load")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(body))?;
+
+                let res = api.send_request(req).await?;
+                let status = res.status();
+                if status != StatusCode::NO_CONTENT {
+                    let res_body = res.into_body().collect().await?.to_bytes();
+                    let res_body = String::from_utf8_lossy(&res_body);
+                    return Err(format!(
+                        "bad firecracker /snapshot/load request status code {status}: {res_body}"
+                    )
+                    .into());
+                }
+                return Ok(api);
+            }
+            ecode = vm.wait() => {
+                let code = ecode?;
+                return Err(format!("firecracker exited before its API could accept requests {code}").into());
+            }
+        }
+    }
+}
+
+impl Resources {
+    pub async fn cleanup(self) -> Result<(), Box<dyn Error>> {
+        if let Some(mut vm) = self.vm {
+            vm.kill().await?;
+        }
+
+        if let Some(jail_dir) = self.jail_dir {
+            match tokio::fs::remove_dir_all(jail_dir).await {
+                Err(err) => match err.kind() {
+                    ErrorKind::NotFound => {}
+                    _ => return Err(err.into()),
+                },
+                _ => {}
+            };
+        }
+
+        if let Some((id, allocator)) = self.id {
+            allocator.free(id);
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id_allocator::LockingFreeStack;
+
+    #[tokio::test]
+    async fn resources_are_cleanedup_or_leaked_correctly() {
+        Resources {
+            ..Default::default()
+        }
+        .cleanup()
+        .await
+        .expect("all resources are None but a cleanup error still occured");
+
+        // a fresh directory that is deleted on drop
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        Resources {
+            jail_dir: Some(dir.clone()),
+            ..Default::default()
+        }
+        .cleanup()
+        .await
+        .expect("dir failed to be cleanup");
+        assert!(
+            !dir.exists(),
+            "dir exists when cleanup should have removed it"
+        );
+
+        let allocator = LockingFreeStack::new(1, 1);
+        let id = allocator.alloc().unwrap();
+        assert!(allocator.alloc().is_err(), "all ids are not exhausted");
+        let arc = Arc::new(allocator);
+        Resources {
+            id: Some((id, arc.clone())),
+            ..Default::default()
+        }
+        .cleanup()
+        .await
+        .expect("the id allocator errored during cleanup");
+        arc.alloc().expect("cleanup did not free the allocation");
+
+        let allocator = LockingFreeStack::new(1, 1);
+        let id = allocator.alloc().unwrap();
+        assert!(allocator.alloc().is_err(), "all ids are not exhausted");
+        let arc = Arc::new(allocator);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_path_buf();
+        assert!(
+            Resources {
+                jail_dir: Some(path),
+                id: Some((id, arc.clone())),
+                ..Default::default()
+            }
+            .cleanup()
+            .await
+            .is_err(),
+            "cleanup should have errored while removing jail_dir"
+        );
+        assert!(
+            arc.alloc().is_err(),
+            "cleanup freed the id instead of leaking it"
+        );
+
+        // a real child process standing in for the VM
+        let vm = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = vm.id().expect("sleep exited before cleanup");
+        Resources {
+            vm: Some(vm),
+            ..Default::default()
+        }
+        .cleanup()
+        .await
+        .expect("cleanup failed to kill the vm");
+        // kill() also waits, so the process is reaped and its /proc entry is gone
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "vm process {pid} is still running after cleanup"
+        );
+
+        // a jail_dir that never existed counts as already cleaned up, so the id is freed
+        let allocator = LockingFreeStack::new(1, 1);
+        let id = allocator.alloc().unwrap();
+        assert!(allocator.alloc().is_err(), "all ids are not exhausted");
+        let arc = Arc::new(allocator);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let missing = tmp.path().join("never-created");
+        Resources {
+            jail_dir: Some(missing),
+            id: Some((id, arc.clone())),
+            ..Default::default()
+        }
+        .cleanup()
+        .await
+        .expect("cleanup treated a missing jail_dir as an error");
+        arc.alloc()
+            .expect("cleanup did not free the id after a missing jail_dir");
     }
 }
