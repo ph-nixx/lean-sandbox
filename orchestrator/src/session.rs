@@ -1,8 +1,8 @@
 use crate::id_allocator::IdAllocator;
 use http_body_util::{BodyExt, Full};
 use hyper::{
-    Method, Request, StatusCode,
-    body::Bytes,
+    Method, Request, Response, StatusCode,
+    body::{Bytes, Incoming},
     client::conn::http1::{self, SendRequest},
     header,
 };
@@ -18,9 +18,13 @@ use std::{
     fs::{self, Permissions},
     os::unix::fs::PermissionsExt,
 };
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{Duration, sleep};
+
+/// Errors cross `.await` points inside spawned tasks, so they must be `Send + Sync`.
+pub type BoxError = Box<dyn Error + Send + Sync>;
 
 const SNAPSHOT_LOAD: &[u8] = br#"{"snapshot_path":"/snap.state","mem_backend":{"backend_type":"File","backend_path":"/snap.mem"},"resume_vm":true}"#;
 const GUEST_API_PATH: &'static str = "run/firecracker.socket";
@@ -47,13 +51,48 @@ struct Resources {
 }
 
 impl Session {
+    /// Opens a stream to guest vsock `port` through Firecracker's host-side socket, retrying
+    /// until the guest is listening or `timeout` passes. Keep using the returned `BufReader`:
+    /// it may already hold bytes the guest sent right after the `OK` line.
+    pub async fn vsock(&self, port: u32, timeout: Duration) -> Result<BufReader<UnixStream>, BoxError> {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let mut stream = UnixStream::connect(&self.vsock).await?;
+                stream.write_all(format!("CONNECT {port}\n").as_bytes()).await?;
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await? == 0 {
+                    // Firecracker closes the connection when nothing listens on `port` yet.
+                    sleep(Duration::from_millis(5)).await;
+                    continue;
+                }
+                if !line.starts_with("OK ") {
+                    return Err(BoxError::from(format!("unexpected vsock reply: {line:?}")));
+                }
+                return Ok(reader);
+            }
+        })
+        .await
+        .map_err(|_| format!("guest vsock port {port} not reachable after {timeout:?}"))?
+    }
+
+    /// Sends one request to this VM's Firecracker API and returns the response; the caller checks the status.
+    pub async fn api(
+        &mut self,
+        method: Method,
+        uri: &str,
+        body: Bytes,
+    ) -> Result<Response<Incoming>, BoxError> {
+        api_request(&mut self.api, method, uri, body).await
+    }
+
     pub async fn new(
         allocator: Arc<dyn IdAllocator>,
         jailer_bin: Arc<Path>,
         fc_bin: Arc<Path>,
         jailer_dir: Arc<Path>,
         base_dir: Arc<Path>,
-    ) -> Result<Session, Box<dyn Error>> {
+    ) -> Result<Session, BoxError> {
         let mut resources = Resources::default();
         match Session::create_session(
             &mut resources,
@@ -86,7 +125,7 @@ impl Session {
         fc_bin: Arc<Path>,
         jailer_dir: Arc<Path>,
         base_dir: Arc<Path>,
-    ) -> Result<(SendRequest<Full<Bytes>>, PathBuf), Box<dyn Error>> {
+    ) -> Result<(SendRequest<Full<Bytes>>, PathBuf), BoxError> {
         let id = allocator.alloc()?;
         let uid = UID_OFFSET + id;
         let id_str = &id.to_string();
@@ -136,7 +175,7 @@ impl Session {
         Ok((api, vsock))
     }
 
-    pub async fn cleanup(self) -> Result<(), Box<dyn Error>> {
+    pub async fn cleanup(self) -> Result<(), BoxError> {
         Resources {
             id: Some(self.id),
             vm: Some(self.vm),
@@ -152,7 +191,7 @@ async fn load_snapshot(
     body: Bytes,
     vm: &mut Child,
     tick: Duration,
-) -> Result<SendRequest<Full<Bytes>>, Box<dyn Error>> {
+) -> Result<SendRequest<Full<Bytes>>, BoxError> {
     loop {
         tokio::select! {
             _ = sleep(tick) => {
@@ -160,20 +199,13 @@ async fn load_snapshot(
                     Ok(conn) => conn,
                     Err(err) => match err.kind() {
                         ErrorKind::NotFound | ErrorKind::ConnectionRefused => continue,
-                        _ => return Err(Box::<dyn Error>::from(err)),
+                        _ => return Err(BoxError::from(err)),
                     }
                 };
 
                 let (mut api, conn) = http1::handshake(TokioIo::new(conn)).await?;
                 tokio::spawn(conn);
-                let req = Request::builder()
-                    .method(Method::PUT)
-                    .uri("/snapshot/load")
-                    .header(header::HOST, "localhost")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Full::new(body))?;
-
-                let res = api.send_request(req).await?;
+                let res = api_request(&mut api, Method::PUT, "/snapshot/load", body).await?;
                 let status = res.status();
                 if status != StatusCode::NO_CONTENT {
                     let res_body = res.into_body().collect().await?.to_bytes();
@@ -194,7 +226,7 @@ async fn load_snapshot(
 }
 
 impl Resources {
-    pub async fn cleanup(self) -> Result<(), Box<dyn Error>> {
+    pub async fn cleanup(self) -> Result<(), BoxError> {
         if let Some(mut vm) = self.vm {
             vm.kill().await?;
         }
@@ -214,6 +246,22 @@ impl Resources {
         }
         Ok(())
     }
+}
+
+/// Builds a Firecracker API request (JSON body, `Host: localhost`) and sends it on `api`.
+async fn api_request(
+    api: &mut SendRequest<Full<Bytes>>,
+    method: Method,
+    uri: &str,
+    body: Bytes,
+) -> Result<Response<Incoming>, BoxError> {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(body))?;
+    Ok(api.send_request(req).await?)
 }
 
 #[cfg(test)]
