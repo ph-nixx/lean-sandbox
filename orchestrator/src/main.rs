@@ -4,12 +4,7 @@ mod session;
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use id_allocator::{IdAllocator, LockingFreeStack};
-use std::{
-    io,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -25,22 +20,22 @@ use tokio_tungstenite::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use crate::session::{BoxError, Session};
+use crate::session::{BoxError, Session, SessionConfig};
 
-/// How long shutdown waits for every session's cleanup before giving up.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// The per-session settings `run_session` needs, taken from the command line.
+#[derive(Clone, Copy)]
+struct RelayConfig {
+    agent_port: u32,
+    evict_duration: Duration,
+    sample_duration: Duration,
+    out_quiet_duration: Duration,
+    /// `H1` limit over one `sample_duration` window, in clock ticks.
+    idle_max_ticks: u64,
+    agent_connect_timeout: Duration,
+    retry_interval: Duration,
+}
 
-/// The guest vsock port `lean-agent` listens on.
-const AGENT_PORT: u32 = 5000;
-
-/// Idle needs this long with no LSP bytes in either direction.
-const SILENCE: Duration = Duration::from_secs(30);
-/// The vCPU check window; the first sample is taken at `SILENCE - SAMPLE_EVERY`.
-const SAMPLE_EVERY: Duration = Duration::from_secs(5);
-/// 10 % of one core over `SAMPLE_EVERY`, in clock ticks (USER_HZ is 100): 0.1 × 5 s × 100.
-const IDLE_MAX_TICKS: u64 = 50;
-
-/// Restores a Firecracker VM for each websocket client and relays LSP messages to Lean inside it.
+/// Restores a Firecracker VM for each websocket client and relay_cfgs LSP messages to Lean inside it.
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
 struct Cli {
@@ -69,6 +64,48 @@ struct Cli {
     /// Where the jailer builds jails: /srv/jailer/<file name of --firecracker>
     #[arg(long, default_value = "/srv/jailer/firecracker")]
     jail_dir: PathBuf,
+
+    /// The guest vsock port lean-agent listens on
+    #[arg(long, default_value_t = 5000)]
+    agent_port: u32,
+
+    /// Seconds without client input before an idle VM is evicted (T_evict). It also covers H2′
+    /// (no input for 5 s), which must stay above Lean's 3 s inlay hint delay: below about 8 s,
+    /// H2′ needs its own check
+    #[arg(long, default_value_t = 30)]
+    evict_duration: u64,
+
+    /// Seconds of the vCPU check window (H1); must be shorter than --evict-duration
+    #[arg(long, default_value_t = 5)]
+    sample_duration: u64,
+
+    /// Seconds nothing may have gone out to the client before a snapshot (H2-out)
+    #[arg(long, default_value_t = 1)]
+    out_quiet_duration: u64,
+
+    /// Highest vCPU use, in percent of one core over --sample-duration, that counts as idle (H1)
+    #[arg(long, default_value_t = 10)]
+    idle_cpu_percent: u64,
+
+    /// Seconds shutdown waits for every session's cleanup before giving up
+    #[arg(long, default_value_t = 10)]
+    shutdown_timeout: u64,
+
+    /// A session's uid is this plus its id; uid_offset + max_n must stay below 65534 (nobody)
+    #[arg(long, default_value_t = 20000)]
+    uid_offset: u32,
+
+    /// Seconds to wait for Firecracker's API to come up and load the snapshot
+    #[arg(long, default_value_t = 3)]
+    load_timeout: u64,
+
+    /// Seconds to wait for lean-agent to answer CONNECT after the restore
+    #[arg(long, default_value_t = 3)]
+    agent_connect_timeout: u64,
+
+    /// Milliseconds between attempts while polling the API and vsock sockets
+    #[arg(long, default_value_t = 5)]
+    retry_interval_ms: u64,
 }
 
 #[tokio::main]
@@ -80,12 +117,39 @@ async fn main() -> io::Result<()> {
         "{} not a directory",
         cli.base_dir.display()
     );
-    let base_dir: Arc<Path> = Arc::from(cli.base_dir);
-    let jailer_bin: Arc<Path> = Arc::from(cli.jailer);
-    let fc_bin: Arc<Path> = Arc::from(cli.firecracker);
-    let jailer_dir: Arc<Path> = Arc::from(cli.jail_dir);
+    assert!(
+        cli.uid_offset
+            .checked_add(cli.max_n)
+            .is_some_and(|top| top < 65534),
+        "--uid-offset + --max-n must stay below 65534 (nobody)"
+    );
+    let retry_interval = Duration::from_millis(cli.retry_interval_ms);
+    let session_cfg = Arc::new(SessionConfig {
+        jailer_bin: cli.jailer,
+        fc_bin: cli.firecracker,
+        jailer_dir: cli.jail_dir,
+        base_dir: cli.base_dir,
+        uid_offset: cli.uid_offset,
+        load_timeout: Duration::from_secs(cli.load_timeout),
+        retry_interval,
+    });
     let allocator: Arc<dyn IdAllocator> =
         Arc::new(LockingFreeStack::new(cli.max_n, cli.free_stack_capacity));
+    assert!(
+        0 < cli.sample_duration && cli.sample_duration < cli.evict_duration,
+        "--sample-duration must be at least 1 and shorter than --evict-duration"
+    );
+    let relay_cfg = RelayConfig {
+        agent_port: cli.agent_port,
+        evict_duration: Duration::from_secs(cli.evict_duration),
+        sample_duration: Duration::from_secs(cli.sample_duration),
+        out_quiet_duration: Duration::from_secs(cli.out_quiet_duration),
+        // A clock tick is 1/100 s (USER_HZ), so 1 % of one core is 1 tick per second.
+        idle_max_ticks: cli.idle_cpu_percent * cli.sample_duration,
+        agent_connect_timeout: Duration::from_secs(cli.agent_connect_timeout),
+        retry_interval,
+    };
+    let shutdown_timeout = Duration::from_secs(cli.shutdown_timeout);
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
@@ -108,18 +172,12 @@ async fn main() -> io::Result<()> {
             _ = sigint.recv() => break,
         };
         let allocator = allocator.clone();
-        let jailer_bin = jailer_bin.clone();
-        let fc_bin = fc_bin.clone();
-        let jailer_dir = jailer_dir.clone();
-        let base_dir = base_dir.clone();
+        let session_cfg = session_cfg.clone();
         let shutdown = shutdown.clone();
         sessions.spawn(async move {
             match accept_async(stream).await {
                 Ok(ws) => {
-                    handle_session(
-                        ws, allocator, jailer_bin, fc_bin, jailer_dir, base_dir, shutdown,
-                    )
-                    .await;
+                    handle_session(ws, allocator, session_cfg, relay_cfg, shutdown).await;
                 }
                 Err(_) => {
                     // decide how to handle error during websocket protocol upgrade
@@ -132,9 +190,9 @@ async fn main() -> io::Result<()> {
     drop(listener);
     shutdown.cancel();
     sessions.close();
-    if timeout(SHUTDOWN_TIMEOUT, sessions.wait()).await.is_err() {
+    if timeout(shutdown_timeout, sessions.wait()).await.is_err() {
         return Err(io::Error::other(format!(
-            "sessions still cleaning up after {SHUTDOWN_TIMEOUT:?}"
+            "sessions still cleaning up after {shutdown_timeout:?}"
         )));
     }
     Ok(())
@@ -143,13 +201,11 @@ async fn main() -> io::Result<()> {
 async fn handle_session(
     mut ws: WebSocketStream<TcpStream>,
     allocator: Arc<dyn IdAllocator>,
-    jailer_bin: Arc<Path>,
-    fc_bin: Arc<Path>,
-    jailer_dir: Arc<Path>,
-    base_dir: Arc<Path>,
+    session_cfg: Arc<SessionConfig>,
+    relay_cfg: RelayConfig,
     shutdown: CancellationToken,
 ) {
-    let session = match Session::new(allocator, jailer_bin, fc_bin, jailer_dir, base_dir).await {
+    let session = match Session::new(allocator, &session_cfg).await {
         Ok(session) => session,
         // decide what to do with the errs
         Err(err) => {
@@ -158,7 +214,7 @@ async fn handle_session(
             return;
         }
     };
-    if let Err((code, err)) = run_session(&mut ws, &session, &shutdown).await {
+    if let Err((code, err)) = run_session(&mut ws, &session, &shutdown, relay_cfg).await {
         eprintln!("{err:?}");
         close(&mut ws, code).await;
     }
@@ -193,21 +249,34 @@ async fn run_session(
     ws: &mut WebSocketStream<TcpStream>,
     session: &Session,
     shutdown: &CancellationToken,
+    relay_cfg: RelayConfig,
 ) -> Result<(), (CloseCode, BoxError)> {
+    let RelayConfig {
+        agent_port,
+        evict_duration,
+        sample_duration,
+        out_quiet_duration,
+        idle_max_ticks,
+        agent_connect_timeout,
+        retry_interval,
+    } = relay_cfg;
     let mut conn = session
-        .vsock(AGENT_PORT, Duration::from_secs(3))
+        .vsock(agent_port, agent_connect_timeout, retry_interval)
         .await
         .map_err(internal)?;
     // Bytes from the agent that do not yet form a whole LSP message.
     let mut from_agent = Vec::new();
-    // Stage 1 waits for `SILENCE - SAMPLE_EVERY` after the last byte, stage 2 samples every `SAMPLE_EVERY`.
-    let idle = sleep(SILENCE - SAMPLE_EVERY);
+    // Stage 1 waits `evict_duration - sample_duration` after the last input; stage 2 samples every `sample_duration`.
+    // Only input resets it: output from Lean never starts new work, so it only has to be quiet
+    // for `out_quiet_duration` at the moment of the decision.
+    let idle = sleep(evict_duration - sample_duration);
     tokio::pin!(idle);
     let mut last_ticks: Option<u64> = None;
+    let mut last_out = Instant::now();
     loop {
         // The branches are cancel safe: `next` and `read_buf` lose nothing if another branch wins.
-        // Each branch evaluates to whether LSP bytes passed.
-        let traffic = tokio::select! {
+        // Each branch evaluates to whether LSP bytes came in from the client.
+        let input = tokio::select! {
             msg = ws.next() => match msg {
                 None | Some(Err(WsError::ConnectionClosed)) => return Ok(()),
                 Some(Err(err)) => return Err(internal(err)),
@@ -235,7 +304,8 @@ async fn run_session(
                 while let Some(body) = take_lsp_message(&mut from_agent).map_err(internal)? {
                     ws.send(Message::text(body)).await.map_err(internal)?;
                 }
-                true
+                last_out = Instant::now();
+                false
             }
             _ = shutdown.cancelled() => {
                 return Err((CloseCode::Away, "orchestrator shutting down".into()));
@@ -243,22 +313,30 @@ async fn run_session(
             _ = &mut idle => {
                 let ticks = session.vcpu_ticks().map_err(internal)?;
                 if let Some(last) = last_ticks
-                    && ticks.saturating_sub(last) <= IDLE_MAX_TICKS
+                    && ticks.saturating_sub(last) <= idle_max_ticks
                 {
-                    // M3: pause, snapshot and stop the VM here. Until then, log and start over.
-                    eprintln!("session idle");
-                    last_ticks = None;
-                    idle.as_mut().reset(Instant::now() + SILENCE - SAMPLE_EVERY);
+                    if last_out.elapsed() < out_quiet_duration {
+                        // `H2-out` fails: wait until output has been quiet long enough. Keep the old
+                        // sample; a CPU window longer than `sample_duration` only makes `H1` stricter.
+                        idle.as_mut().reset(last_out + out_quiet_duration);
+                    } else {
+                        // M3: pause, snapshot and stop the VM here. Until then, log and start over.
+                        eprintln!("session idle");
+                        last_ticks = None;
+                        idle.as_mut().reset(Instant::now() + evict_duration - sample_duration);
+                    }
                 } else {
                     last_ticks = Some(ticks);
-                    idle.as_mut().reset(Instant::now() + SAMPLE_EVERY);
+                    idle.as_mut().reset(Instant::now() + sample_duration);
                 }
+
                 false
             }
         };
-        if traffic {
+        if input {
             last_ticks = None;
-            idle.as_mut().reset(Instant::now() + SILENCE - SAMPLE_EVERY);
+            idle.as_mut()
+                .reset(Instant::now() + evict_duration - sample_duration);
         }
     }
 }

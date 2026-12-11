@@ -32,7 +32,21 @@ const GUEST_UDS_PATH: &'static str = "run/app.socket";
 const SHARED: [&'static str; 4] = ["lean.ext4", "app.ext4", "snap.mem", "snap.state"];
 const ROOTFS: &'static str = "rootfs.ext4";
 const ROOTFS_MODE: u32 = 0o600;
-const UID_OFFSET: u32 = 20000;
+
+/// Host-side settings every session needs, taken from the orchestrator's command line.
+pub struct SessionConfig {
+    pub jailer_bin: PathBuf,
+    pub fc_bin: PathBuf,
+    /// Where the jailer builds jails: `/srv/jailer/<file name of fc_bin>`.
+    pub jailer_dir: PathBuf,
+    pub base_dir: PathBuf,
+    /// A session's uid is `uid_offset + id`.
+    pub uid_offset: u32,
+    /// How long to wait for Firecracker's API to come up and load the snapshot.
+    pub load_timeout: Duration,
+    /// How long to wait between attempts while polling a socket.
+    pub retry_interval: Duration,
+}
 
 /// The resource provider for a particular session that only handles creation and cleanup.
 pub struct Session {
@@ -58,6 +72,7 @@ impl Session {
         &self,
         port: u32,
         timeout: Duration,
+        retry_interval: Duration,
     ) -> Result<BufReader<UnixStream>, BoxError> {
         tokio::time::timeout(timeout, async {
             loop {
@@ -69,7 +84,7 @@ impl Session {
                 let mut line = String::new();
                 if reader.read_line(&mut line).await? == 0 {
                     // Firecracker closes the connection when nothing listens on `port` yet.
-                    sleep(Duration::from_millis(5)).await;
+                    sleep(retry_interval).await;
                     continue;
                 }
                 if !line.starts_with("OK ") {
@@ -123,22 +138,10 @@ impl Session {
 
     pub async fn new(
         allocator: Arc<dyn IdAllocator>,
-        jailer_bin: Arc<Path>,
-        fc_bin: Arc<Path>,
-        jailer_dir: Arc<Path>,
-        base_dir: Arc<Path>,
+        config: &SessionConfig,
     ) -> Result<Session, BoxError> {
         let mut resources = Resources::default();
-        match Session::create_session(
-            &mut resources,
-            allocator,
-            jailer_bin,
-            fc_bin,
-            jailer_dir,
-            base_dir,
-        )
-        .await
-        {
+        match Session::create_session(&mut resources, allocator, config).await {
             Ok((api, vsock)) => Ok(Session {
                 api: api,
                 vsock: vsock,
@@ -156,13 +159,19 @@ impl Session {
     async fn create_session(
         resources: &mut Resources,
         allocator: Arc<dyn IdAllocator>,
-        jailer_bin: Arc<Path>,
-        fc_bin: Arc<Path>,
-        jailer_dir: Arc<Path>,
-        base_dir: Arc<Path>,
+        config: &SessionConfig,
     ) -> Result<(SendRequest<Full<Bytes>>, PathBuf), BoxError> {
+        let SessionConfig {
+            jailer_bin,
+            fc_bin,
+            jailer_dir,
+            base_dir,
+            uid_offset,
+            load_timeout,
+            retry_interval,
+        } = config;
         let id = allocator.alloc()?;
-        let uid = UID_OFFSET + id;
+        let uid = uid_offset + id;
         let id_str = &id.to_string();
         let uid_str = &uid.to_string();
         resources.id = Some((id, allocator));
@@ -197,14 +206,12 @@ impl Session {
         );
 
         let api_socket = &chroot.join(GUEST_API_PATH);
-        let tick = Duration::from_millis(5);
-        let timeout = Duration::from_secs(3);
         let api = tokio::time::timeout(
-            timeout,
-            load_snapshot(api_socket, Bytes::from_static(SNAPSHOT_LOAD), vm, tick),
+            *load_timeout,
+            load_snapshot(api_socket, Bytes::from_static(SNAPSHOT_LOAD), vm, *retry_interval),
         )
         .await
-        .map_err(|_| format!("firecracker API was not accepting requests after {timeout:?}"))??;
+        .map_err(|_| format!("firecracker API was not accepting requests after {load_timeout:?}"))??;
 
         let vsock = chroot.join(GUEST_UDS_PATH);
         Ok((api, vsock))
